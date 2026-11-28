@@ -8,13 +8,13 @@ cd "$ROOT"
 
 TASK="${TASK:?TASK=<instance_id> required (e.g. abishekvashok__cmatrix.5c082c6)}"
 HOURS="${HOURS:-2}"
-OUT_DIR="${OUT_DIR:-$ROOT/out/pbench}"
+OUT_DIR="${OUT_DIR:-${PBENCH_OUTPUT_DIR:-$ROOT/out}/pbench}"
 PROFILE="${PROFILE:?PROFILE=pbench-single-node-<task> required}"
 case "$PROFILE" in
     pbench-single-node-?*) ;;
     *) echo "[pbench] FATAL: this release supports PROFILE=pbench-single-node-<task> only" >&2; exit 1 ;;
 esac
-ENV_FILE="$ROOT/.env.$PROFILE"
+ENV_FILE="${ENV_DIR:-$ROOT}/.env.$PROFILE"
 
 run_budget_seconds() {
     python3 -c "print(int(round(float('$HOURS')*3600)))"
@@ -186,39 +186,14 @@ teardown() {
 
 seed_repo() {
     log "seeding cleanroom workspace from $CLEANROOM_IMG"
-    if ! sudo docker image inspect "$CLEANROOM_IMG" >/dev/null 2>&1; then
-        log "pulling $CLEANROOM_IMG (first run; agents get NO internet so this MUST happen host-side now)"
-        sudo docker pull "$CLEANROOM_IMG" >/dev/null 2>&1 \
-            || die "cannot pull $CLEANROOM_IMG (check task id / dockerhub access)"
-    fi
-    local cleanroom_id
-    # Resolve the tag once so extracted assets and recorded provenance agree.
+    local cleanroom_id cache base_cache
     cleanroom_id="$(sudo docker image inspect --format '{{.Id}}' "$CLEANROOM_IMG")" \
-        || die "cannot identify reference image"
-    local seed_dir="$OUT_DIR/$TASK/_seed"
-    rm -rf "$seed_dir"; mkdir -p "$seed_dir"
-    PROGRAMBENCH_DOCKER_ORG="$DOCKER_ORG" \
-        python3 tools/pbench_submission.py seed --image "$cleanroom_id" \
-        --into "$seed_dir" --bin-out "$BIN_PATH" \
-        || die "seed extraction failed"
-    if [ -f "$BIN_PATH" ]; then
-        # Workers may execute the reference as UID 10000, but may not read its bytes.
-        sudo chown 0:0 "$BIN_PATH"
-        sudo chmod 0111 "$BIN_PATH"
-        sudo -n python3 - "$BIN_PATH" "$OUT_DIR/$TASK/reference.json" "$CLEANROOM_IMG" "$cleanroom_id" <<'PY'
-import hashlib, json, pathlib, sys
-binary, metadata, image, image_id = sys.argv[1:]
-with open(binary, 'rb') as stream:
-    digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-pathlib.Path(metadata).write_text(json.dumps(dict(image=image, image_id=image_id,
-    executable_sha256=digest, executable_bytes=pathlib.Path(binary).stat().st_size), indent=2) + '\n')
-PY
-        log "reference binary staged 0111 at $BIN_PATH (mounted /opt/pbench/executable)"
-    else
-        log "WARN: no reference binary extracted; agents will get /dev/null mount"
-    fi
-    log "seed workspace ready at $seed_dir (push into Gitea is handled by bootstrap/initial-commit)"
-    echo "$seed_dir" > "$OUT_DIR/$TASK/.seed_path"
+        || die "cleanroom image missing: $CLEANROOM_IMG (prepare the image before launch)"
+    base_cache="${XDG_CACHE_HOME:-$HOME/.cache}/agensh"
+    [ -z "${AGENSH_STORAGE_ROOT:-}" ] || base_cache="$AGENSH_STORAGE_ROOT/.infra/cache"
+    cache="${PBENCH_SEED_CACHE:-$base_cache/task-seeds}"
+    python3 tools/seed_cache.py stage "$cache" "$CLEANROOM_IMG" "$cleanroom_id" "$OUT_DIR/$TASK" \
+        || die "could not stage verified cleanroom seed from $cleanroom_id"
 }
 
 MM_ADMIN_TOKEN=""
@@ -592,16 +567,16 @@ main() {
     sudo docker image inspect "$agent_img" >/dev/null 2>&1 \
         || die "agent image missing: $agent_img (build it with scripts/pbench_build_pertask_images.sh)"
     log "bringing up $PROFILE stack"
-    make -s render-pbench-base PROFILE="$PROFILE" >/dev/null 2>&1 \
-        || die "render-pbench-base failed for $PROFILE"
-    local _want_w _got_w _base="$ROOT/docker/_gen-prod.$PROFILE.yml"
-    _want_w="$(grep -E '^PBENCH_WORKERS_PER_TEAM=' "$ROOT/.env.$PROFILE" 2>/dev/null | cut -d= -f2 | tr -d ' ')"
+    make -s compose-ready PROFILE="$PROFILE" >/dev/null 2>&1 \
+        || die "prepared Compose unavailable for $PROFILE"
+    local _want_w _got_w _base="${PBENCH_COMPOSE_DIR:-$ROOT/docker}/_gen-prod.$PROFILE.yml"
+    _want_w="$(grep -E '^PBENCH_WORKERS_PER_TEAM=' "$ENV_FILE" 2>/dev/null | cut -d= -f2 | tr -d ' ')"
     if [ -n "$_want_w" ]; then
         [ -f "$_base" ] || die "compose base not rendered: $_base"
         _got_w="$(grep -cE '^  agent-worker[0-9]+:' "$_base" || true)"
         [ "$_got_w" = "$_want_w" ] \
             || die "compose base $_base has $_got_w workers, .env asks for $_want_w"
-        log "compose base rendered: $_want_w workers/team"
+        log "compose base verified: $_want_w workers/team"
     fi
     local up_lock="/tmp/pbench-make-up.lock"
     # Serialize infrastructure bring-up across experiments sharing this host.
@@ -662,11 +637,12 @@ main() {
     rm -rf "$pbench_tmp"; mkdir -p "$pbench_tmp"
     export TMPDIR="$pbench_tmp"
       local in_slice=()
-      if command -v systemd-run >/dev/null 2>&1 && systemctl cat pbench.slice >/dev/null 2>&1; then
-          in_slice=(sudo -n systemd-run --scope --quiet --slice=pbench.slice --collect --uid="$(id -u)" --gid="$(id -g)")
-          log "eval runs inside pbench.slice (aggregate ceiling)"
+      local slice="${PBENCH_SLICE:-pbench.slice}"
+      if command -v systemd-run >/dev/null 2>&1 && systemctl cat "$slice" >/dev/null 2>&1; then
+          in_slice=(sudo -n systemd-run --scope --quiet --slice="$slice" --collect --uid="$(id -u)" --gid="$(id -g)")
+          log "eval runs inside $slice (aggregate ceiling)"
       else
-          log "WARN: pbench.slice not installed -- eval runs UNCAPPED (see docker/pbench.slice)"
+          log "WARN: $slice not installed -- eval runs UNCAPPED (see docker/pbench.slice)"
       fi
     local uv_bin programbench_bin
     uv_bin="$(command -v uv 2>/dev/null || true)"

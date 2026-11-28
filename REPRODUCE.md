@@ -11,6 +11,11 @@ The defaults are 8 workers, 6 hours per task, `gpt-5.6-sol`, high reasoning
 effort, the Responses API and a 272,000-token prompt window. The launch scripts
 check the recorded model settings before starting.
 
+For heterogeneous teams, set `AGENT_CONFIG` to the separate count/model/endpoint
+JSON described in [Mixed-model teams](tools/README.md#mixed-model-teams).
+It replaces the team size, freezes worker assignments and validates each model
+route before launch; without it the homogeneous settings above are unchanged.
+
 ## Repository layout
 
 | Component | Guide |
@@ -30,8 +35,141 @@ keep that checkout fixed throughout a run.
 
 ## Prerequisites
 
+### Local isolated installation
+
+The source checkouts and analysis live under `~/agensh`. Pass a provisioned
+experiments disk with `--storage-root`; this installation uses
+`/data2/juheon/Agensh`. The launcher derives the code root from its own file.
+The storage root is not inferred from the source or the working directory.
+Task preparation, launch, archiving and evaluation use this repository's scripts.
+
+| Directory | Contents |
+|---|---|
+| `Agensh/`, `ProgramBench/` | Source checkouts under `~/agensh` |
+| `Agensh/config/teams/` | Reusable team definitions (one `config.json` per team) |
+| `$STORAGE/.infra/config/` | Machine-specific Docker, systemd, networking and model-route settings |
+| `$STORAGE/.infra/launches/<run-id>/` | Private generated task profiles, Compose, team snapshots and nonsecret launch summary |
+| `$STORAGE/datasets/<task-id>/` | Local test blobs and licenses for all five prepared tasks |
+| `$STORAGE/runs/` | Only the original scripts' `output/` and `trajectories/` |
+| `analysis/` | Post-run extraction, checkpoint evaluation, plots and replay code; see [analysis guide](../analysis/README.md) |
+| `analysis/reports/` | Derived analysis metrics, graphs and standalone replay HTML |
+| `$STORAGE/.infra/` | Private Docker/containerd storage, sockets, HOME directories, live `state/`, caches, `venvs/programbench/` and tools |
+
+Dataset files are hard links to the retained download cache, not symlinks.
+`PROGRAMBENCH_BLOB_DIR` points at `datasets/`; no ProgramBench code change is needed.
+Archived runs retain their original provenance; old paths in historical logs are
+not rewritten.
+
+**Normal workflow on this installation**:
+
+```bash
+cd ~/agensh/Agensh
+STORAGE=/data2/juheon/Agensh
+./scripts/launch_single_node.sh --storage-root "$STORAGE" --team sol1-luna15 --task jgm__pandoc.5caad90 --minutes 90 --prepare-only
+# Start a fresh launch using the same inputs:
+./scripts/launch_single_node.sh --storage-root "$STORAGE" --team sol1-luna15 --task jgm__pandoc.5caad90 --minutes 90
+```
+
+The selected disk must already contain its datasets and `.infra/` machine setup.
+A real launch verifies that the private daemon belongs to that disk. Changing
+this option does not install or reconfigure a system service.
+
+Repeat `--task` to select several tasks. Each invocation issues a new run ID
+and private Compose profile suffix; no previously prepared directory is
+overwritten. `--prepare-only` renders and validates the merged Compose model
+offline (including worker model/image mapping and disjoint task networks).
+It does not enter the engine namespace, start containers, call models or
+evaluate. Its network slot is a preview, not a permanent reservation.
+A real launch leases a slot through completion, checks installed images,
+ports and networks in the isolated engine and invokes the existing preflight
+and launcher. It never installs/restarts the host engine. Existing
+`PREFLIGHT_ONLY=1` on `scripts/launch_single_node.sh` is **not** an offline
+check; that preflight probes containers and model endpoints.
+
+**What is reused:** task worker images and cleanroom images are local prerequisites;
+ordinary `up` uses `--no-build --pull never`, even when starting a single worker.
+Pull third-party images or explicitly build project images before running. Local
+shared service build inputs are checked for changes at preflight. A changed team
+does not require a new worker image.
+
+Each team launch freezes a generated base per task and one copy of each overlay
+in its private `generated/` directory. Preparation validates the merged model
+once and stores its service roster. Worker startup, status and teardown verify
+the recorded checksums and use those same files; missing or edited inputs are
+an error, not a reason to regenerate them. Docker still interpolates the actual
+run-start clock and reference-file bind when starting services. A new independent
+launch gets its own passwords, ports, team snapshot, workspaces and mutable data.
+
+On first use of a resolved cleanroom image ID, the team runner extracts its
+official `/workspace` into `$STORAGE/.infra/cache/task-seeds/`. The cache key
+includes the seed extractor source version. Concurrent runs lock per key and
+publish only complete entries. Each run gets an independent `_seed/` working
+copy. The root-owned, execute-only reference binary is **hard-linked** into
+both `out/bin/executable` and the archived output on the same filesystem;
+a different filesystem receives a protected copy instead. Workers still mount
+only the individual binary read-only. Existing archives are never rewritten.
+`--prepare-only` does not populate this cache or contact Docker's daemon.
+
+The machine's `.infra/config/launch.json` defines the public upstream URL,
+worker proxy base URL and local worker image tag. Put `LLM_UPSTREAM_TOKEN`
+in `.infra/home/.pbench-upstream.env` (mode 600) or supply it in the caller's
+environment. Provider credentials are not part of team configs or `launch.json`.
+Treat `.env` and generated Compose as private. New files use mode 600 and
+private directories mode 700. Every launch generates its own inputs from the team
+and machine settings; saved experiment outputs are never used as launch inputs.
+`ENV_DIR` and `PBENCH_COMPOSE_DIR` are set for that invocation only. Archived
+trajectories and `runs/output/` remain inputs for post-run analysis.
+
+If the dedicated engine is stopped, start its dedicated systemd service:
+
+```bash
+sudo systemctl start agenshjuheon-engine.service
+```
+
+Use the Agensh launcher above to start tasks: it enters the isolated engine only for a real
+launch. For a new task, prepare the test blobs and worker image once (see the
+image build section); you do not need a saved profile or Compose file.
+
+The wrapper redirects even `sudo docker` to the private engine.
+`.infra/config/systemd/agenshjuheon.slice` retains the release policy: `MemoryMax=80%`,
+`MemorySwapMax=0`, and `TasksMax=120000`, without a CPU quota.
+Both the private engine and its container cgroups are descendants of this slice.
+The original per-container resource limits are unchanged.
+`agenshjuheon-reboot-guard.service` runs the original guard script through the
+private wrapper, after `agenshjuheon-engine.service` reports readiness. Both
+services are enabled at boot; experiments are not automatically resumed.
+No existing host Docker service, data root or network is modified.
+The launcher checks these actual units through `PBENCH_SLICE` and
+`PBENCH_REBOOT_GUARD_UNIT`, whose defaults remain the original unit names.
+Docker uses its default daemon shutdown timeout (15 seconds); no local override
+is applied.
+
+`PBENCH_CGROUP_PARENT` overrides the generated team's cgroup parent; its default
+remains `pbench.slice`. `COMPOSE_OVERLAY` can append a deployment-specific Compose
+file; the standard deployment is unchanged when it is unset.
+`ENV_DIR` selects the profile directory for both generation and execution.
+`PBENCH_OUTPUT_DIR` selects driver/build logs and task outputs;
+`PBENCH_COMPOSE_DIR` selects generated Compose files. When unset, all three retain
+their original checkout-relative defaults. Compose asset paths remain relative
+to the checkout's `docker/` directory even when generated files live elsewhere.
+The profile generator honors `DATA_ROOT`; the local wrapper sets it to `.infra/state`.
+The local override only places the original `egress-proxy` in the private cgroup.
+The unmodified `scripts/strip_metadata_proxy.py` retains the release's request
+normalization, buffering, retry and timeout behavior. Workers remain on the
+internal network. The workspace entry point supplies
+`PBENCH_AGENT_BASE_URL=http://egress-proxy:4180/v1` and
+`LLM_UPSTREAM=http://10.0.2.2:8536` from the machine settings **before**
+profile generation; do not hand-edit generated files.
+Only the upstream endpoint points at the existing host Copilot proxy.
+The earlier 128 GiB/16-core/30,000-PID caps, custom nginx model relay and Docker
+log-rotation limits were removed on 2026-10-25; completed runs retain their
+original recorded conditions and are not retroactively changed.
+Generated profiles and shutdown archives contain credentials; keep them private.
+The custom study supervisor and its generated reports were removed. No additional
+run controller or automatic hold policy is installed.
+
 Use Linux with Docker Engine, Compose v2, systemd and cgroup v2. Host tools
-include Bash, Make, Python 3.11+, Git, curl, jq, `envsubst`, `flock` and `uv`.
+include Bash, Make, Python 3.11+, Git, curl, jq, rsync, `envsubst`, `flock` and `uv`.
 The scripts require passwordless `sudo` for Docker and container-owned data.
 
 Install the [memory slice](docker/pbench.slice) and
@@ -161,6 +299,7 @@ the Dockerfile, output tag and build context for
 | [mini-router/Dockerfile](mini-router/Dockerfile) | `omcgitea-mini-router:local` | `mini-router/` |
 | [board-service/Dockerfile](board-service/Dockerfile) | `omcgitea-board:local` | `board-service/` |
 | [secret-service/Dockerfile](secret-service/Dockerfile) | `omcgitea-secret-service:local` | `secret-service/` |
+| [tools/llm/Dockerfile](tools/llm/Dockerfile) (Azure teams only) | `omcgitea-azure-egress:local` | repository root |
 | [docker/bootstrap/Dockerfile](docker/bootstrap/Dockerfile) | `omcgitea-bootstrap:local` | `docker/bootstrap/` |
 
 Then use [pbench_build_pertask_images.sh](scripts/pbench_build_pertask_images.sh)
@@ -175,8 +314,11 @@ writes per-task logs plus `out/pertask-build/summary.txt`. Require
 `board=True copilot=yes` in each successful result.
 `JOBS` limits build concurrency; use one build at a time on a shared host.
 The helper builds worker images only and requires the base artifact above.
-Compose builds bootstrap and secret-service during startup, but not the router
-or board. Other third-party service images are pulled by Compose.
+Bootstrap, secret-service and the optional Azure gateway have Compose build
+definitions, but are not built during startup. Prepare them explicitly with
+`make build PROFILE=...` or the corresponding `docker build` in the dedicated
+engine. Router and board use their documented build commands; fetch missing
+third-party images explicitly. The team snapshot/archive helper requires rsync.
 
 ### Fresh builds and private image tags
 

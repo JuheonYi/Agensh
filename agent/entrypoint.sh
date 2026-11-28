@@ -149,7 +149,7 @@ fi
 provider_key="$ANTHROPIC_API_KEY"
 # Translate the launcher's legacy ANTHROPIC_* names to Copilot's OpenAI provider.
 COPILOT_PROVIDER_TYPE="${COPILOT_PROVIDER_TYPE:-openai}"
-if [ "$COPILOT_PROVIDER_TYPE" != "openai" ]; then
+if [ "$COPILOT_PROVIDER_TYPE" != "openai" ] && [ "$COPILOT_PROVIDER_TYPE" != "azure" ]; then
     echo "[entrypoint] FATAL: unsupported COPILOT_PROVIDER_TYPE=$COPILOT_PROVIDER_TYPE" >&2
     exit 1
 fi

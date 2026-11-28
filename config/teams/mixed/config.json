@@ -1,0 +1,15 @@
+{
+  "agents": [
+    {"count": 2, "model": "gpt-6-astra"},
+    {
+      "count": 4,
+      "model": "gpt-5.1",
+      "endpoint": "https://mcg-openai-eastus2.openai.azure.com/"
+    },
+    {
+      "count": 2,
+      "model": "gpt-5.4",
+      "endpoint": "https://MCG-AIService-WestUS3.openai.azure.com/openai/v1/"
+    }
+  ]
+}

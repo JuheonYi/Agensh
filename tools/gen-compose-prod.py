@@ -3,8 +3,16 @@
 # Make writes this to docker/_gen-prod.<profile>.yml and adds the pbench overlay.
 
 import os
+import hashlib
+import json
+
+from team_config import read_snapshot
+
+TEAM = read_snapshot(os.environ["AGENT_TEAM_SNAPSHOT"]) if os.environ.get("AGENT_TEAM_SNAPSHOT") else None
 
 WORKERS_PER_TEAM = int(os.environ.get("PBENCH_WORKERS_PER_TEAM") or 16)
+if TEAM and WORKERS_PER_TEAM != len(TEAM["workers"]):
+    raise ValueError("Profile worker count differs from frozen team mapping")
 
 ALL_AGENTS = [f"worker{w}" for w in range(1, WORKERS_PER_TEAM + 1)]
 
@@ -15,7 +23,7 @@ name: omcgitea
 x-agent: &agent-base
   init: true
   stop_grace_period: 10m
-  cgroup_parent: pbench.slice
+  cgroup_parent: "${PBENCH_CGROUP_PARENT:-pbench.slice}"
   mem_limit: 64g
   memswap_limit: 64g
   image: "${AGENT_IMAGE:?AGENT_IMAGE required}"
@@ -43,7 +51,7 @@ x-agent-env: &agent-env-base
   BOARD_IDS: "pbench-top"
 
 x-mini-router: &mini-router-base
-  cgroup_parent: pbench.slice
+  cgroup_parent: "${PBENCH_CGROUP_PARENT:-pbench.slice}"
   mem_limit: 8g
   memswap_limit: 8g
   image: "${MINI_ROUTER_IMAGE:-omcgitea-mini-router:local}"
@@ -71,7 +79,7 @@ services:
   gitea:
     image: docker.gitea.com/gitea:1.22.6
     restart: unless-stopped
-    cgroup_parent: pbench.slice
+    cgroup_parent: "${PBENCH_CGROUP_PARENT:-pbench.slice}"
     depends_on:
       mysql: { condition: service_healthy }
     ulimits:
@@ -108,7 +116,7 @@ services:
   nginx-edge:
     image: nginx:1.27-alpine
     restart: unless-stopped
-    cgroup_parent: pbench.slice
+    cgroup_parent: "${PBENCH_CGROUP_PARENT:-pbench.slice}"
     depends_on:
       gitea:
         condition: service_healthy
@@ -127,7 +135,7 @@ services:
   gitea-admin-init:
     image: docker.gitea.com/gitea:1.22.6
     restart: "no"
-    cgroup_parent: pbench.slice
+    cgroup_parent: "${PBENCH_CGROUP_PARENT:-pbench.slice}"
     depends_on:
       gitea:
         condition: service_healthy
@@ -159,7 +167,7 @@ services:
       context: ./bootstrap
     image: "${BOOTSTRAP_IMAGE:-omcgitea-bootstrap:local}"
     restart: "no"
-    cgroup_parent: pbench.slice
+    cgroup_parent: "${PBENCH_CGROUP_PARENT:-pbench.slice}"
     depends_on:
       gitea: { condition: service_healthy }
       gitea-admin-init: { condition: service_completed_successfully }
@@ -186,7 +194,7 @@ services:
       context: ../secret-service
     image: "${SECRET_SERVICE_IMAGE:-omcgitea-secret-service:local}"
     restart: unless-stopped
-    cgroup_parent: pbench.slice
+    cgroup_parent: "${PBENCH_CGROUP_PARENT:-pbench.slice}"
     depends_on:
       bootstrap: { condition: service_completed_successfully }
     environment:
@@ -205,7 +213,7 @@ services:
   act-runner:
     image: gitea/act_runner:0.2.11
     restart: unless-stopped
-    cgroup_parent: pbench.slice
+    cgroup_parent: "${PBENCH_CGROUP_PARENT:-pbench.slice}"
     depends_on:
       bootstrap: { condition: service_completed_successfully }
     environment:
@@ -245,7 +253,7 @@ services:
   mysql:
     image: mysql:8.4
     restart: unless-stopped
-    cgroup_parent: pbench.slice
+    cgroup_parent: "${PBENCH_CGROUP_PARENT:-pbench.slice}"
     command: ["--innodb-use-native-aio=0", "--max-connections=${MYSQL_MAX_CONNECTIONS:-1000}", "--innodb-buffer-pool-size=${MYSQL_INNODB_BUFFER_POOL_SIZE:-134217728}"]
     environment:
       MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD required}"
@@ -265,7 +273,7 @@ services:
   mattermost:
     image: mattermost/mattermost-team-edition:10.6
     restart: unless-stopped
-    cgroup_parent: pbench.slice
+    cgroup_parent: "${PBENCH_CGROUP_PARENT:-pbench.slice}"
     ulimits:
       nofile: { soft: "${MM_NOFILE:-65536}", hard: "${MM_NOFILE:-65536}" }
     environment:
@@ -295,7 +303,7 @@ services:
   board-service:
     image: "${BOARD_IMAGE:-omcgitea-board:local}"
     restart: unless-stopped
-    cgroup_parent: pbench.slice
+    cgroup_parent: "${PBENCH_CGROUP_PARENT:-pbench.slice}"
     depends_on:
       mysql: { condition: service_healthy }
     environment:
@@ -369,6 +377,29 @@ ROUTER_BLOCK = '''
       retries: 6
 '''
 
+def team_overrides(worker):
+    provider = worker["endpoint"]
+    service = "llm-" + hashlib.sha256(
+        json.dumps({k: v for k, v in worker.items() if k != "agent"}, sort_keys=True).encode()
+    ).hexdigest()[:10]
+    base = f"http://{service}:4180"
+    if provider and worker["provider_type"] == "openai":
+        base += "/openai/v1"
+    env = {
+        "ANTHROPIC_MODEL": worker["model"],
+        "COPILOT_PROVIDER_TYPE": worker["provider_type"],
+        "COPILOT_PROVIDER_WIRE_API": worker["wire_api"],
+        "COPILOT_PROVIDER_MODEL_ID": worker["model"],
+        "COPILOT_PROVIDER_WIRE_MODEL": worker["wire_model"],
+        "COPILOT_PROVIDER_AZURE_API_VERSION": worker["api_version"],
+        "COPILOT_AGENT_REASONING_EFFORT": worker["reasoning_effort"],
+        "COPILOT_PROVIDER_MAX_PROMPT_TOKENS": str(worker["max_prompt_tokens"]),
+    }
+    env["ANTHROPIC_BASE_URL"] = base if provider else (os.environ.get("PBENCH_AGENT_BASE_URL") or "http://egress-proxy:4180/v1")
+    environment = "".join(f"      {key}: {json.dumps(value)}\n" for key, value in env.items())
+    return environment, service
+
+
 def build():
     # Bootstrap identities, board membership and service names use the same worker list.
     agents_csv = ",".join(f"${{ORG_NAME}}-{s}" for s in ALL_AGENTS)
@@ -377,8 +408,41 @@ def build():
     members = ",\n".join(f'          "${{ORG_NAME}}-{s}"' for s in ALL_AGENTS)
     out.append(INFRA.replace("{AGENTS_CSV}", agents_csv)
                .replace("{BOARD_MEMBERS}", members))
-    for short in ALL_AGENTS:
-        out.append(AGENT_BLOCK.replace("__SHORT__", short))
+    for index, short in enumerate(ALL_AGENTS):
+        block = AGENT_BLOCK.replace("__SHORT__", short)
+        if TEAM:
+            worker = TEAM["workers"][index]
+            environment, service = team_overrides(worker)
+            block = block.replace("      <<: *agent-env-base\n", "      <<: *agent-env-base\n" + environment)
+            if worker["endpoint"]:
+                block = block.replace("    depends_on:\n", f"    depends_on:\n      {service}:\n        condition: service_healthy\n", 1)
+        out.append(block)
+    if TEAM:
+        services = set()
+        for worker in TEAM["workers"]:
+            _, service = team_overrides(worker)
+            if not worker["endpoint"] or service in services:
+                continue
+            services.add(service)
+            provider = json.dumps({k: v for k, v in worker.items() if k != "agent"})
+            out.append(f'''
+  {service}:
+    image: omcgitea-azure-egress:local
+    build:
+      context: ..
+      dockerfile: tools/llm/Dockerfile
+    cgroup_parent: "${{PBENCH_CGROUP_PARENT:-pbench.slice}}"
+    networks: [default, egress]
+    environment:
+      LLM_PROVIDER: {json.dumps(provider)}
+    volumes:
+      - "${{AZURE_AUTH_DIR:?AZURE_AUTH_DIR required}}:/auth:ro"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4180/healthz', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+''')
     for short in ALL_AGENTS:
         out.append(ROUTER_BLOCK.replace("__SHORT__", short))
     return "".join(out)

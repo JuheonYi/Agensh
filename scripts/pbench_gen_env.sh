@@ -13,6 +13,11 @@ PROFILE_SUFFIX="${PROFILE_SUFFIX:-}"
     || { echo "FATAL: PROFILE_SUFFIX must begin with a lowercase letter or digit and contain only lowercase letters, digits and hyphens" >&2; exit 2; }
 PORT_BASE="${PORT_BASE:-22000}"
 SUBNET_OCTET="${SUBNET_OCTET:-216}"
+if [ -n "${AGENT_CONFIG:-}" ]; then
+    WORKERS="$(python3 "$ROOT/tools/team_config.py" count "$AGENT_CONFIG")" || exit 1
+    AGENT_CONFIG="$(realpath "$AGENT_CONFIG")"
+    export AGENT_CONFIG
+fi
 WORKERS="${WORKERS:-8}"
 TASKS="${TASKS:-jgm__pandoc.5caad90}"
 
@@ -53,12 +58,21 @@ for task in $TASKS; do
     python3 - "$out" "$MODE" "$short" "$(task_index "$task")" "$PORT_BASE" "$SUBNET_OCTET" \
               "$WORKERS" "$ROOT" <<'PY' || { echo "FATAL: generating $out failed" >&2; exit 1; }
 import os, re, secrets, string, sys
+import pwd
+from pathlib import Path
 out, mode, short, idx, port_base, octet, workers, root = sys.argv[1:]
 idx, port_base, workers = int(idx), int(port_base), int(workers)
 profile = f"pbench-{mode}-{short}"
 suffix = os.environ.get("PROFILE_SUFFIX", "")
 if suffix:
     profile += f"-{suffix}"
+team_snapshot = None
+if os.environ.get("AGENT_CONFIG"):
+    sys.path.insert(0, str(Path(root) / "tools"))
+    from team_config import fingerprint, load, write_snapshot
+    team = load(os.environ["AGENT_CONFIG"])
+    team_snapshot = Path(os.environ.get("PBENCH_COMPOSE_DIR", str(Path(root) / "docker"))) / f"team.{profile}.{fingerprint(team)[:8]}.json"
+    write_snapshot(team, team_snapshot)
 http = port_base + idx * 10
 mm = http + 2
 if not 1 <= http <= 65533 or not 0 <= int(octet) <= 255:
@@ -93,7 +107,7 @@ keys = [
     ("EDGE_MM_PORT", mm),
     ("EDGE_DOMAIN", "localhost"),
     ("MATTERMOST_SITE_URL", f"http://localhost:{mm}"),
-    ("DATA_ROOT", f"{root}/.claude-team-data"),
+    ("DATA_ROOT", os.environ.get("DATA_ROOT") or f"{root}/.claude-team-data"),
     ("PBENCH_CLEANROOM_TAG", "task_cleanroom_v6"),
     ("GITEA_ADMIN_USER", "chairman"),
     ("GITEA_ADMIN_PASSWORD", password("GITEA_ADMIN_PASSWORD", 22)),
@@ -102,7 +116,7 @@ keys = [
     ("SECRET_SERVICE_INTERNAL_AUTH", password("SECRET_SERVICE_INTERNAL_AUTH", 64)),
     ("MATTERMOST_ADMIN_USER", "mmadmin"),
     ("MATTERMOST_ADMIN_PASSWORD", password("MATTERMOST_ADMIN_PASSWORD", 23)),
-    ("ANTHROPIC_BASE_URL", "http://egress-proxy:4180"),
+    ("ANTHROPIC_BASE_URL", os.environ.get("PBENCH_AGENT_BASE_URL") or "http://egress-proxy:4180"),
     ("PBENCH_LLM_UPSTREAM", os.environ["LLM_UPSTREAM"]),
     ("AGENT_KIND", "copilot"),
     ("COPILOT_PROVIDER_TYPE", "openai"),
@@ -124,6 +138,13 @@ keys = [
 for key in ("MINI_ROUTER_IMAGE", "BOARD_IMAGE", "BOOTSTRAP_IMAGE", "SECRET_SERVICE_IMAGE"):
     if os.environ.get(key):
         keys.append((key, os.environ[key]))
+if team_snapshot:
+    if os.environ.get("PBENCH_AGENT_BASE_URL"):
+        keys.append(("PBENCH_AGENT_BASE_URL", os.environ["PBENCH_AGENT_BASE_URL"]))
+    keys.extend([
+        ("AGENT_TEAM_SNAPSHOT", str(team_snapshot.resolve())),
+        ("AZURE_AUTH_DIR", os.environ.get("AZURE_CONFIG_DIR", str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".azure"))),
+    ])
 body = "".join(f"{k}={v}\n" for k, v in keys)
 tmp = f"{out}.tmp.{os.getpid()}"
 with open(tmp, "w") as f:

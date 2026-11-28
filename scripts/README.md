@@ -8,7 +8,7 @@ prerequisites and configuration examples are in the
 | File(s) | Responsibility |
 |---|---|
 | `pbench_gen_env.sh` | Writes private per-task profiles, preserving passwords and allocating ports/subnets |
-| `launch_single_node.sh` | Checks all team profiles, images, host guards and the live model route before launch |
+| `launch_single_node.sh` | With `--storage-root` and `--team`, prepares profiles on the selected disk (`--prepare-only` stops here); the no-argument execution phase checks images, host guards and the live model route before launch |
 | `lib_launch.sh` | Profile/run naming, environment precedence and inference/evaluation sequencing |
 | `pbench_run.sh` | Seeds one task, starts workers, sends reminders/idle nudges, exports and stops workers |
 | `pbench_chain.sh` | Separates run/eval phases, salvages interrupted output and verifies trajectory copies before cleanup |

@@ -8,19 +8,20 @@ PROFILE="${PROFILE:?PROFILE=pbench-<mode>-<task> required}"
 : "${SUFFIX:?SUFFIX (<mode>.<RUN_ID>) required}"
 : "${TRAJ_ROOT:?TRAJ_ROOT required}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LOG="${LOG:-$ROOT/out/chain-${PROFILE}.log}"
-SUMMARY="${SUMMARY:-$ROOT/out/chain-${PROFILE}.summary}"
-OUT_ROOT="${OUT_ROOT:-$ROOT/out/$PROFILE}"
+PBENCH_OUTPUT_DIR="${PBENCH_OUTPUT_DIR:-$ROOT/out}"
+LOG="${LOG:-$PBENCH_OUTPUT_DIR/chain-${PROFILE}.log}"
+SUMMARY="${SUMMARY:-$PBENCH_OUTPUT_DIR/chain-${PROFILE}.summary}"
+OUT_ROOT="${OUT_ROOT:-$PBENCH_OUTPUT_DIR/$PROFILE}"
 PB_REPO="${PROGRAMBENCH_REPO:-$HOME/programbench}"
 DOCKER_SUDO_SHIM="$ROOT/scripts/pbench-docker-sudo.sh"
-ENV_FILE="$ROOT/.env.$PROFILE"
+ENV_FILE="${ENV_DIR:-$ROOT}/.env.$PROFILE"
 if [ -z "${DATA_ROOT:-}" ] && [ -f "$ENV_FILE" ]; then
     DATA_ROOT="$(awk -F= '$1=="DATA_ROOT"{sub(/\r$/,"",$2); print $2; exit}' "$ENV_FILE")"
 fi
 DATA_ROOT="${DATA_ROOT:-$ROOT/.claude-team-data}"
 DATA_DIR="$DATA_ROOT/$PROFILE"
 
-mkdir -p "$TRAJ_ROOT" "$ROOT/out"
+mkdir -p "$TRAJ_ROOT" "$PBENCH_OUTPUT_DIR"
 touch "$SUMMARY"
 
 log() { echo "[chain $(date -u +%H:%M:%S)] $*" | tee -a "$LOG"; }
@@ -81,6 +82,10 @@ allocate_ports() {
         while [ "$new" = "$EDGE_HTTP_PORT" ]; do new=$(pick_free_port); done
         log "EDGE_MM_PORT ${EDGE_MM_PORT:-unset} unavailable → reallocating to $new"
         EDGE_MM_PORT="$new"; changed=1
+    fi
+    if [ $changed -eq 1 ] && [ "${PBENCH_FROZEN_COMPOSE:-0}" = 1 ]; then
+        log "FATAL: reserved ports are occupied; refusing to rewrite a frozen launch profile"
+        return 1
     fi
     if [ $changed -eq 1 ]; then
         ENV_BACKUP="$ENV_FILE.chain-orig"
@@ -163,11 +168,19 @@ snapshot_run_and_clean() {
         log "WARN: $DATA_DIR missing, nothing to snapshot from data-root"
     fi
     if [ -d "$OUT_ROOT/$task" ]; then
-        sudo cp -a "$OUT_ROOT/$task/." "$dst/out/" \
+        sudo mkdir -p "$dst/out" || return 1
+        sudo rsync -aHAX --exclude='/bin/executable' -- "$OUT_ROOT/$task/" "$dst/out/" \
             && log "copied out/$task -> $dst/out/" \
             || { log "ERROR: out/$task copy failed; refusing cleanup"; return 1; }
     fi
-    sudo chown -R "$(id -u):$(id -g)" "$dst" 2>/dev/null || true
+    # A previous snapshot may already hard-link this root-owned reference.
+    # Never chown its inode (the cache and other runs share it).
+    sudo find "$dst" -path "$dst/out/bin/executable" -prune -o \
+        -exec chown -h "$(id -u):$(id -g)" {} + || return 1
+    if [ -f "$OUT_ROOT/$task/bin/executable" ]; then
+        python3 "$ROOT/tools/seed_cache.py" share "$OUT_ROOT/$task/bin/executable" \
+            "$dst/out/bin/executable" || return 1
+    fi
     sudo -n python3 "$ROOT/agent/archive.py" check "$DATA_DIR" || return 1
     sudo -n python3 "$ROOT/agent/archive.py" check "$dst/data-root" || return 1
     log "make clean PROFILE=$PROFILE (out/$task preserved for Phase 2 eval)"
@@ -236,10 +249,21 @@ launch_task() {
     # Keep inference alive across terminal disconnects and record its exit separately.
     local task="$1"
     local hours="${HOURS:-6}"
+    local team
+    team="$(awk -F= '$1=="AGENT_TEAM_SNAPSHOT"{print substr($0,length($1)+2);exit}' "$ENV_FILE")"
+    if [ -n "$team" ]; then
+        python3 - "$ROOT" "$team" "$TRAJ_ROOT/${task}.${SUFFIX}/team_config.json" <<'PY' || return 1
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]) / "tools"))
+from team_config import read_snapshot, write_snapshot
+write_snapshot(read_snapshot(sys.argv[2]), Path(sys.argv[3]))
+PY
+    fi
     log "launching $task (${hours}h, SKIP_EVAL=1)"
     cd "$ROOT" || { log "FATAL: cd $ROOT failed"; return 1; }
-    local run_log="$ROOT/out/pbench-${task}-${SUFFIX}.log"
-    local rcfile="$ROOT/out/pbench-${task}-${SUFFIX}.rc"
+    local run_log="$PBENCH_OUTPUT_DIR/pbench-${task}-${SUFFIX}.log"
+    local rcfile="$PBENCH_OUTPUT_DIR/pbench-${task}-${SUFFIX}.rc"
     rm -f "$rcfile"
     { nohup env \
         TASK="$task" \
@@ -291,8 +315,8 @@ for t in "${TASKS[@]}"; do
         log "skipping run for $t (submission already present from prior salvage)"
         continue
     fi
-    launch_task "$t"
-    snapshot_run_and_clean "$t"
+    launch_task "$t" || exit 1
+    snapshot_run_and_clean "$t" || exit 1
 done
 log "=== Phase 1 complete ==="
 fi

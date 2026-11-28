@@ -4,7 +4,7 @@
 # PBENCH_GUARD_DRY_RUN=1 lists affected projects without stopping containers.
 set -u
 ROOT="${PBENCH_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-LOG="${PBENCH_GUARD_LOG:-$ROOT/out/reboot-guard.log}"
+LOG="${PBENCH_GUARD_LOG:-${PBENCH_OUTPUT_DIR:-$ROOT/out}/reboot-guard.log}"
 DRY="${PBENCH_GUARD_DRY_RUN:-0}"
 
 DOCKER="docker"
@@ -29,11 +29,25 @@ fi
 say "found $(printf '%s\n' "$projects" | grep -c .) orphaned stack(s) after boot:"
 printf '%s\n' "$projects" | sed 's/^/    /' | tee -a "$LOG"
 
+down_project() (
+    local p="$1" matches
+    cd "$ROOT" || return 1
+    if [ -n "${AGENSH_STORAGE_ROOT:-}" ]; then
+        # A reboot loses the launch environment, not the prepared files.
+        shopt -s nullglob
+        matches=("$AGENSH_STORAGE_ROOT"/.infra/launches/*/profiles/".env.$p")
+        [ "${#matches[@]}" -eq 1 ] || return 1
+        ENV_DIR="${matches[0]%/*}"
+        export ENV_DIR PBENCH_COMPOSE_DIR="${ENV_DIR%/*}/generated" PBENCH_FROZEN_COMPOSE=1
+    fi
+    timeout 300 make down PROFILE="$p"
+)
+
 for proj in $projects; do
     profile="${proj#omcgitea-}"
     n=$($DOCKER ps -q --filter "label=com.docker.compose.project=$proj" 2>/dev/null | grep -c . || true)
     say "stopping $proj ($n containers, profile=$profile) — data preserved"
-    if ! (cd "$ROOT" && timeout 300 make down PROFILE="$profile" >>"$LOG" 2>&1); then
+    if ! down_project "$profile" >>"$LOG" 2>&1; then
         # Label-scoped fallback handles projects whose generated Compose files are gone.
         say "WARN: make down failed for $proj; stopping its containers by label"
         ids=$($DOCKER ps -q --filter "label=com.docker.compose.project=$proj" 2>/dev/null)

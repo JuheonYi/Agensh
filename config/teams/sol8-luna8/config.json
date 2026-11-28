@@ -1,0 +1,6 @@
+{
+  "agents": [
+    {"count": 8, "model": "gpt-5.6-sol"},
+    {"count": 8, "model": "gpt-5.6-luna"}
+  ]
+}

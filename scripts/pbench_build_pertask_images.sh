@@ -5,7 +5,7 @@ set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT" || exit 1
 JOBS="${JOBS:-6}"
 TAG="${TAG:-pbench}"
-LOGDIR="$ROOT/out/pertask-build"; mkdir -p "$LOGDIR"
+LOGDIR="${PBENCH_OUTPUT_DIR:-$ROOT/out}/pertask-build"; mkdir -p "$LOGDIR"
 SUMMARY="$LOGDIR/summary.txt"; : > "$SUMMARY"
 
 TASKS="${TASKS:-ffmpeg__ffmpeg.360a402 universal-ctags__ctags.243595e typst__typst.88356d0

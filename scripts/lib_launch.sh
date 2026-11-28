@@ -2,6 +2,8 @@
 # Profile names isolate live state; the run ID names the archived trajectory.
 : "${ROOT:?}" "${MODE:?}" "${TASKS:?}" "${HOURS:?}"
 PB_REPO="${PROGRAMBENCH_REPO:-$HOME/programbench}"
+ENV_DIR="${ENV_DIR:-$ROOT}"
+PBENCH_OUTPUT_DIR="${PBENCH_OUTPUT_DIR:-$ROOT/out}"
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 [[ "$RUN_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "FATAL: RUN_ID='$RUN_ID' must match [A-Za-z0-9._-]+" >&2; exit 1; }
 PROFILE_SUFFIX="${PROFILE_SUFFIX:-}"
@@ -9,7 +11,7 @@ PROFILE_SUFFIX="${PROFILE_SUFFIX:-}"
     || { echo "FATAL: PROFILE_SUFFIX must begin with a lowercase letter or digit and contain only lowercase letters, digits and hyphens" >&2; exit 2; }
 SUFFIX="$MODE.$RUN_ID"
 TRAJ_ROOT="${TRAJ_ROOT:-$HOME/pbench-trajectories}"
-DRIVER_LOG="$ROOT/out/$MODE.driver.log"
+DRIVER_LOG="$PBENCH_OUTPUT_DIR/$MODE.driver.log"
 
 log() { echo "[$MODE $(date -u +%H:%M:%S)] $*" | tee -a "$DRIVER_LOG"; }
 short() { local t="${1#*__}"; echo "${t%%.*}" | tr -cd 'a-z0-9-'; }
@@ -74,18 +76,23 @@ run_chain() {
             SUFFIX="$SUFFIX"
             TASKS_ENV="$task"
             TRAJ_ROOT="$TRAJ_ROOT"
-            OUT_ROOT="$ROOT/out/$p"
+            OUT_ROOT="$PBENCH_OUTPUT_DIR/$p"
             PROGRAMBENCH_REPO="$PB_REPO"
             HOURS="$HOURS"
         )
         log "starting $task (${HOURS}h) profile=$p"
         env "${common[@]}" PHASE=run PATH="$HOME/.local/bin:$PATH" \
-            "$ROOT/scripts/pbench_chain.sh" > "$ROOT/out/chain-$p.driver.log" 2>&1
+            "$ROOT/scripts/pbench_chain.sh" > "$PBENCH_OUTPUT_DIR/chain-$p.driver.log" 2>&1
         rc=$?
+        if [ "$rc" -ne 0 ]; then
+            log "RUN phase failed for $task (rc=$rc); not scheduling evaluation of an incomplete archive"
+            [ ${#EVAL_PIDS[@]} -eq 0 ] || wait "${EVAL_PIDS[@]}" 2>/dev/null || true
+            return "$rc"
+        fi
         log "finished RUN $task (rc=$rc) — eval detached"
         # Evaluation consumes the exported submission while the next task runs.
         env "${common[@]}" PHASE=eval PATH="$HOME/.local/bin:$PATH" \
-            nohup "$ROOT/scripts/pbench_chain.sh" >> "$ROOT/out/chain-$p.driver.log" 2>&1 &
+            nohup "$ROOT/scripts/pbench_chain.sh" >> "$PBENCH_OUTPUT_DIR/chain-$p.driver.log" 2>&1 &
         EVAL_PIDS+=($!)
         log "  eval $task pid=$! (runs alongside the next task)"
     done
