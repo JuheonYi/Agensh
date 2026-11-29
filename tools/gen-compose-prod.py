@@ -7,7 +7,7 @@ import hashlib
 import json
 
 from team_config import read_snapshot
-from worker_runtimes import ROUTE_SERVICES, engine, route_requirements, route_url, selection
+from worker_runtimes import ROUTE_SERVICES, engine, compose_image_ref, route_requirements, route_url, selection
 
 TEAM = read_snapshot(os.environ["AGENT_TEAM_SNAPSHOT"]) if os.environ.get("AGENT_TEAM_SNAPSHOT") else None
 
@@ -461,6 +461,8 @@ def team_overrides(worker):
 
 def build():
     # Bootstrap identities, board membership and service names use the same worker list.
+    if os.environ.get("AGENSH_PROFILE_SPEC") and (not TEAM or any(selection(w)[0] != "copilot" for w in TEAM['workers'])):
+        raise ValueError("worker profiling requires a Copilot-only team")
     agents_csv = ",".join(f"${{ORG_NAME}}-{s}" for s in ALL_AGENTS)
     out = []
     routes = route_requirements(TEAM)
@@ -486,12 +488,15 @@ def build():
                           "WORKER_BASE_URL": route_url(route), "WORKER_EFFORT": worker["reasoning_effort"]}
                 block = block.replace("      <<: *agent-env-base\n", "      <<: *worker-env\n" + "".join(
                     f"      {k}: {json.dumps(v)}\n" for k, v in values.items()))
-                image = engine(worker).image("${AGENT_IMAGE:?AGENT_IMAGE required}")
+                image = compose_image_ref(kind)
                 block = block.replace("    <<: *agent-base\n", f'    <<: *agent-base\n    image: "{image}"\n')
                 if route == "openai":
                     block = block.replace("    depends_on:", "    networks: [default, direct-workers]\n    depends_on:", 1)
             if worker["endpoint"] or route != "legacy":
                 block = block.replace("    depends_on:\n", f"    depends_on:\n      {service}:\n        condition: service_healthy\n", 1)
+        if os.environ.get("AGENSH_PROFILE_SPEC"):
+            from worker_profiling import worker_block
+            block = worker_block(block, json.loads(os.environ['AGENSH_PROFILE_SPEC']), worker, index+1, len(ALL_AGENTS))
         out.append(block)
     if TEAM:
         services = set()

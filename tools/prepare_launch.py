@@ -29,6 +29,7 @@ def cli():
     p.add_argument("--team", required=True, help="Agensh/config/teams/<name>/config.json")
     p.add_argument("--task", required=True, action="append", help="ProgramBench instance ID (repeatable)")
     p.add_argument("--minutes", required=True, type=int, help="Inference budget per task")
+    p.add_argument("--profile", action="store_true", help="Record the Copilot workers of each task in its trajectory/profiler directory")
     p.add_argument("--prepare-only", action="store_true",
                    help="Generate private files and validate Compose locally; no containers, model calls or evaluation")
     a = p.parse_args()
@@ -107,20 +108,82 @@ def machine_env(infra, helpers, requirements):
     return {k: settings[k] for k in keys if k in settings} | machine | {"PYTHONDONTWRITEBYTECODE": "1"}
 
 
-def render(task, expected, options, env):
+def pin_worker_image(ref, env, helpers, kind="copilot"):
+    """Resolve one runtime tag once. All subsequent probes use only its immutable ID."""
+    def docker(*argv):
+        return subprocess.check_output([str(helpers / "in-env"), "docker", *argv],
+                                       env=env, text=True, timeout=60).strip()
+    image_id = docker("image", "inspect", "--format", "{{.Id}}", ref)
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        raise ValueError(f"invalid worker image ID: {ref}")
+    run = ("run", "--rm", "--network", "none", "--pull", "never", "--entrypoint")
+    record = {"image": ref, "image_id": image_id}
+    if kind == "copilot":
+        output = docker(*run, "/usr/local/bin/copilot-wrapped", image_id, "--no-auto-update", "--version")
+        match = re.search(r"^GitHub Copilot CLI (\d+\.\d+\.\d+(?:-[\w.-]+?)?)\.?\s*$", output, re.MULTILINE)
+        if not match:
+            raise ValueError(f"cannot identify Copilot CLI in {ref}")
+        return record | {"copilot_cli_version": match[1]}
+    if kind == "codex":
+        labels = json.loads(docker("image", "inspect", "--format", "{{json .Config.Labels}}", image_id)) or {}
+        expected = {k: labels.get('io.agensh.codex.' + k + '-version') for k in ('cli', 'acp')}
+        expr = ('JSON.stringify({cli:require("/opt/codex/node_modules/@openai/codex/package.json").version,'
+                'acp:require("/opt/codex/node_modules/@agentclientprotocol/codex-acp/package.json").version})')
+        actual = json.loads(docker(*run, '/opt/agentrt/bin/node', image_id, '-p', expr))
+        if actual != expected or not all(isinstance(v, str) and v for v in expected.values()):
+            raise ValueError(f'Codex image {ref} package versions differ from its build ARG labels')
+        return record | actual
+    raise ValueError(f'no version probe for worker runtime {kind}')
+
+
+def pin_profile_images(ef, params, team, pin):
+    """Expand all task tags before pinning any of them. Only mutate this launch's private env."""
+    tags = worker_runtimes.image_tags(team['workers'], params['AGENT_IMAGE'])
+    records = {}
+    updates = {}
+    for kind, tag in tags.items():
+        key = worker_runtimes.image_key(kind)
+        if params.get(key) != tag:
+            raise ValueError(f'unexpected image reference for {kind}: {params.get(key)!r}')
+        records[kind] = pin(tag, kind)
+        updates[key] = records[kind]['image_id']
+    lines = ef.read_text().splitlines()
+    for key, image_id in updates.items():
+        lines[lines.index(key + '=' + params[key])] = key + '=' + image_id
+    ef.write_text('\n'.join(lines) + '\n')
+    params.update(updates)
+    return records
+
+
+def render(task, expected, options, env, live_helpers=None):
     short = re.sub(r"[^a-z0-9-]", "", task.split("__", 1)[-1].split(".", 1)[0])
     profile = f"pbench-single-node-{short}-{options['PROFILE_SUFFIX']}"
     profiles, generated = Path(options["ENV_DIR"]), Path(options["PBENCH_COMPOSE_DIR"])
     ef = profiles / (".env." + profile)
     params = dict(line.split("=", 1) for line in ef.read_text().splitlines() if line and not line.startswith("#"))
+    runtime = None
     if team_config.read_snapshot(params["AGENT_TEAM_SNAPSHOT"]) != expected:
         raise ValueError(f"team snapshot mismatch: {profile}")
+    if live_helpers is not None:
+        runtime = pin_profile_images(ef, params, expected,
+                                     lambda tag, kind: pin_worker_image(tag, env, live_helpers, kind))
     subprocess.run(["make", "-s", "check-env", "render-pbench-base", f"PROFILE={profile}"],
                    env=env, cwd=SOURCE, check=True)
+    base = generated / f"_gen-prod.{profile}.yml"
+    if runtime is not None:
+        # Freeze the worker and Actions-runner image fields themselves, not just the
+        # env file: later Compose environment interpolation must not override a pin.
+        text = base.read_text()
+        for kind, record in runtime.items():
+            expression = worker_runtimes.compose_image_ref(kind)
+            if expression not in text:
+                raise ValueError(f'missing generated image reference for {kind}')
+            text = text.replace(expression, record['image_id'])
+        base.write_text(text)
     # The Compose CLI resolves YAML locally. A deliberately nonexistent socket
     # prevents static validation from talking to *any* Docker daemon.
     result = subprocess.run([
-        "docker", "compose", "-f", str(generated / f"_gen-prod.{profile}.yml"),
+        "docker", "compose", "-f", str(base),
         "-f", str(generated / "pbench-overlay.yml"), "-f", str(generated / "machine-overlay.yml"),
         "--project-directory", str(SOURCE / "docker"), "--project-name", f"omcgitea-{profile}",
         "--env-file", str(ef), "config", "--format", "json",
@@ -143,7 +206,7 @@ def render(task, expected, options, env):
         router = config["services"][f"mini-router-worker{i}"]["environment"]
         if (values[model_key] != w["model"] or values["AGENT_KIND"] != kind or
             router.get("AGENT_KIND", "copilot") != kind or
-            agent["image"] != worker_runtimes.engine(w).image(params["AGENT_IMAGE"])):
+            agent["image"] != params[worker_runtimes.image_key(kind)]):
             raise ValueError(f"worker runtime/model/image mismatch: {profile}")
         if route != "legacy":
             if (values["WORKER_ROUTE"] != route or router.get("WORKER_ROUTE") != route or
@@ -152,11 +215,13 @@ def render(task, expected, options, env):
                 raise ValueError(f"worker route mismatch: {profile}")
         elif not w["endpoint"] and values["ANTHROPIC_BASE_URL"] != env["PBENCH_AGENT_BASE_URL"]:
             raise ValueError(f"worker proxy route mismatch: {profile}")
+    if config['services']['act-runner']['environment']['GITEA_RUNNER_LABELS'] != 'ubuntu-latest:docker://' + params['AGENT_IMAGE']:
+        raise ValueError(f'Actions runner image mismatch: {profile}')
     services = generated / f"{profile}.services"
     services.write_text("".join(f"{name}\n" for name in sorted(config["services"])))
     # Keep unexpanded YAML: the reference bind and experiment clock are set at
     # run time. Seal the validated inputs rather than freezing /dev/null or an empty clock.
-    inputs = [generated / f"_gen-prod.{profile}.yml", generated / "pbench-overlay.yml",
+    inputs = [base, generated / "pbench-overlay.yml",
               generated / "machine-overlay.yml", services, ef, Path(params["AGENT_TEAM_SNAPSHOT"])]
     (generated / f"{profile}.sha256").write_text("".join(
         f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {os.path.relpath(p, generated)}\n" for p in inputs
@@ -164,9 +229,7 @@ def render(task, expected, options, env):
     return ({int(params[k]) for k in ("EDGE_HTTP_PORT", "EDGE_MM_PORT")},
             {ipaddress.ip_network(params["PBENCH_SUBNET_" + k]) for k in ("DEFAULT", "EDGE", "EGRESS")},
             {service["image"] for service in config["services"].values() if "image" in service}
-            | {"programbench/" + task.replace("__", "_1776_", 1) + ":" + params["PBENCH_CLEANROOM_TAG"]},
-            {workers[f"agent-worker{i}"]["image"] for i, w in enumerate(expected["workers"], 1)
-             if w.get("runtime") == "codex"})
+            | {"programbench/" + task.replace("__", "_1776_", 1) + ":" + params["PBENCH_CLEANROOM_TAG"]}, runtime)
 
 
 def check_live(ports, networks, images, env, helpers):
@@ -191,23 +254,6 @@ def check_live(ports, networks, images, env, helpers):
         raise ValueError("network slot has occupied ports in the private namespace; retry")
 
 
-def installed_codex_versions(images, run):
-    report = {}
-    for tag in sorted(images):
-        image = json.loads(run('docker', 'image', 'inspect', tag))[0]
-        labels = image['Config'].get('Labels') or {}
-        expected = {k: labels.get('io.agensh.codex.' + k + '-version') for k in ('cli', 'acp')}
-        # Inspect the immutable ID, without a model, token, mounts, or network.
-        expr = 'JSON.stringify({cli:require("/opt/codex/node_modules/@openai/codex/package.json").version,' \
-               'acp:require("/opt/codex/node_modules/@agentclientprotocol/codex-acp/package.json").version})'
-        actual = json.loads(run('docker', 'run', '--pull', 'never', '--rm', '--network', 'none',
-                                '--entrypoint', '/opt/agentrt/bin/node', image['Id'], '-p', expr))
-        if actual != expected or not all(isinstance(v, str) and v for v in expected.values()):
-            raise ValueError(f'Codex image {tag} package versions differ from its build ARG labels')
-        report[tag] = {'image_id': image['Id'], **actual}
-    return report
-
-
 def main():
     args = cli()
     os.umask(0o077)
@@ -224,6 +270,8 @@ def main():
     if not team.is_file():
         raise ValueError(f"unknown team: {team}")
     resolved = team_config.load(team)
+    if args.profile and any(worker_runtimes.selection(w)[0] != "copilot" for w in resolved["workers"]):
+        raise ValueError("--profile requires a Copilot-only team")
     for task in args.task:
         registry = CODE_ROOT / "ProgramBench/src/programbench/data/tasks" / task
         if not (registry / "task.yaml").is_file():
@@ -254,18 +302,36 @@ def main():
         generated = Path(options["PBENCH_COMPOSE_DIR"])
         shutil.copyfile(SOURCE / "docker/docker-compose.pbench.yml", generated / "pbench-overlay.yml")
         shutil.copyfile(infra / "config/compose.override.yml", generated / "machine-overlay.yml")
-        ports, networks, images, codex_images = set(), set(), set(), set()
+        profiler_program = None
+        if args.profile:
+            from worker_profiling import stage, prepare_worker_paths
+            profiler_program = stage(infra)
+        stores, scopes, runtimes = {}, [], {}
+        ports, networks, images = set(), set(), set()
         for task in args.task:
-            ps, ns, ims, codex = render(task, resolved, options, prepare)
+            render_env = prepare
+            if profiler_program is not None:
+                store = Path(env['TRAJ_ROOT']) / f'{task}.single-node.{rid}' / 'profiler'
+                stores[task] = str(store)
+                spec, worker_scopes = prepare_worker_paths(launch, task, options['PROFILE_SUFFIX'],
+                                                         resolved['workers'], store, profiler_program, SOURCE)
+                scopes.extend(worker_scopes)
+                render_env = prepare | {'AGENSH_PROFILE_SPEC': json.dumps(spec)}
+            ps, ns, ims, runtime = render(task, resolved, options, render_env, None if args.prepare_only else helpers)
+            if runtime is not None:
+                runtimes[task] = runtime
             if ports & ps or any(a.overlaps(b) for a in ns for b in networks):
                 raise ValueError("generated tasks have overlapping ports or subnets")
             ports.update(ps)
             networks.update(ns)
             images.update(ims)
-            codex_images.update(codex)
+        codex_images = {c['image']: {k:c[k] for k in ('image_id','cli','acp')}
+                        for kinds in runtimes.values() if (c := kinds.get('codex'))}
         (launch / "launch.json").write_text(json.dumps({
+            **({"codex_images": codex_images} if codex_images else {}),
             "run_id": rid, "team": args.team, "tasks": args.task, "minutes": args.minutes,
             "storage_root": str(storage),
+            **({"profiler": stores} if args.profile else {}),
             "profile_suffix": options["PROFILE_SUFFIX"], "ports": sorted(ports),
             "networks": sorted(map(str, networks)), "prepare_only": args.prepare_only,
         }, indent=2) + "\n")
@@ -274,14 +340,29 @@ def main():
             return 0
         env.pop("LLM_UPSTREAM_TOKEN", None)
         check_live(ports, networks, images, env, helpers)
-        if codex_images:
-            manifest = launch / "launch.json"
-            data = json.loads(manifest.read_text())
-            data["codex_images"] = installed_codex_versions(codex_images, lambda *args: subprocess.check_output(
-                [str(helpers / "in-env"), *args], env=env, text=True))
-            manifest.write_text(json.dumps(data, indent=2) + "\n")
-        return subprocess.call([str(helpers / "in-env"), "env", *[f"{k}={v}" for k, v in options.items()],
-                                "bash", str(SOURCE / "scripts/launch_single_node.sh")], env=env, cwd=SOURCE)
+        for store in stores.values():
+            Path(store).mkdir(mode=0o700, parents=True, exist_ok=False)
+        for task, records in runtimes.items():
+            # Keep the original receipt format for existing Copilot-only consumers.
+            runtime = records['copilot'] if len(records) == 1 else {
+                'version': 2, 'runtimes': records, 'actions_runner': 'copilot',
+                'workers': {w['agent']: worker_runtimes.selection(w)[0] for w in resolved['workers']},
+            }
+            trajectory = Path(env['TRAJ_ROOT']) / f'{task}.single-node.{rid}'
+            trajectory.mkdir(parents=True, exist_ok=True)
+            with (trajectory / "worker-runtime.json").open("x") as f:
+                json.dump(runtime, f, indent=2)
+                f.write("\n")
+        command = [str(helpers/'in-env'), 'env', *[f'{k}={v}' for k,v in options.items()],
+                   'bash', str(SOURCE / 'scripts/launch_single_node.sh')]
+        if not args.profile:
+            return subprocess.call(command, env=env, cwd=SOURCE)
+        from worker_profiling import observers, report_measurements
+        with observers(profiler_program, scopes, launch, env) as manager:
+            rc = subprocess.call(command, env=env, cwd=SOURCE)
+        report_measurements(stores, [w['agent'] for w in resolved['workers']], rc, manager.returncode,
+                            profiler_program / "worker/agent-profiler")
+        return rc
 
 
 if __name__ == "__main__":

@@ -5,6 +5,11 @@ set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT" || exit 1
 JOBS="${JOBS:-6}"
 TAG="${TAG:-pbench}"
+copilot_args=()
+if [[ -n "${COPILOT_CLI_VERSION:-}" ]]; then
+    [[ "$COPILOT_CLI_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || { echo "Expected an exact COPILOT_CLI_VERSION" >&2; exit 2; }
+    copilot_args+=(--build-arg "COPILOT_CLI_VERSION=$COPILOT_CLI_VERSION")
+fi
 LOGDIR="${PBENCH_OUTPUT_DIR:-$ROOT/out}/pertask-build"; mkdir -p "$LOGDIR"
 SUMMARY="$LOGDIR/summary.txt"; : > "$SUMMARY"
 
@@ -35,28 +40,35 @@ build_one() {
     local base="programbench/${t/__/_1776_}:task_cleanroom_v6"
     local name="omcgitea-agent-$(short "$t"):$TAG"
     local lg="$LOGDIR/$(short "$t").log"
+    local checks
     if sudo docker build -f agent/Dockerfile \
-         --build-arg TASK_IMAGE="$base" -t "$name" . >"$lg" 2>&1; then
-        local ok
-        ok=$(sudo docker run --rm --network none --entrypoint sh "$name" -c '
+         --build-arg TASK_IMAGE="$base" "${copilot_args[@]}" -t "$name" . >"$lg" 2>&1 &&
+       checks=$(sudo docker run --rm --network none --entrypoint sh "$name" -c '
             b=$(ls /usr/local/cargo/registry/cache/*/ 2>/dev/null | grep -cE "^clap-4\.6\.1")
             n=$(command -v node >/dev/null && echo onpath || echo private)
             m=$(python3 -c "import json;print(\"board\" in json.load(open(\"/opt/omcgitea/config/mcp.json.tmpl\"))[\"mcpServers\"])" 2>/dev/null)
             a=$([ -x /usr/local/bin/copilot-wrapped ] && echo yes || echo NO)
-            echo "clap461=$b node=$n board=$m copilot=$a"' 2>/dev/null)
-        echo "OK   $name  $ok" >> "$SUMMARY"
+            echo "clap461=$b node=$n board=$m copilot=$a"
+            [ "$m" = True ] && [ "$a" = yes ]' 2>>"$lg"); then
+        echo "OK   $name  $checks" >> "$SUMMARY"
     else
+        [[ -z "${checks:-}" ]] || printf '%s\n' "$checks" >> "$lg"
         echo "FAIL $name  (see $lg)" >> "$SUMMARY"
+        return 1
     fi
 }
 
 log "building $(echo $TASKS | wc -w) images, ${JOBS} at a time -> $LOGDIR"
 # Each build appends one result; wait for a slot before starting another.
+pids=()
 for t in $TASKS; do
     build_one "$t" &
+    pids+=("$!")
     while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do sleep 5; done
 done
-wait
+rc=0
+for pid in "${pids[@]}"; do wait "$pid" || rc=1; done
 log "=== done ==="
 sort "$SUMMARY"
 echo "  ok=$(grep -c '^OK' "$SUMMARY")  failed=$(grep -c '^FAIL' "$SUMMARY")"
+exit "$rc"

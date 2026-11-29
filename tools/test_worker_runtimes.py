@@ -28,7 +28,7 @@ def test_legacy_and_extended_snapshots(tmp_path):
         ("codex", "ghc"),
         ("codex", "openai"),
     ]
-    assert "codex" not in mixed["runtime_versions"]  # image not inspected in offline preparation
+    assert "runtime_versions" not in mixed and "copilot_cli_version" not in legacy
     p.write_text(json.dumps(mixed))
     assert team_config.read_snapshot(p) == mixed
     mixed["workers"][1]["route"] = "openai"
@@ -219,19 +219,55 @@ def test_codex_image_build_arguments(tmp_path, overrides):
     assert argv[argv.index('-t') + 1] == 'omcgitea-agent-pandoc:test-codex'
 
 
-def test_live_versions_verified_against_image_id():
-    from tools.prepare_launch import installed_codex_versions
-    actual={'cli':'0.172.0','acp':'2.12.1'}
-    def run(*argv):
-        if argv[1:3] == ('image','inspect'):
-            return json.dumps([{'Id':'sha256:example', 'Config':{'Labels':{
-                'io.agensh.codex.cli-version':'0.172.0','io.agensh.codex.acp-version':'2.12.1'}}}])
-        assert argv[1]=='run' and 'sha256:example' in argv and '--network' in argv
+def test_live_versions_verified_against_image_id(monkeypatch):
+    from tools import prepare_launch
+
+    image_id = "sha256:" + "7a" * 32
+    expected = {"cli": "0.172.0", "acp": "2.12.1"}
+    actual = expected.copy()
+
+    def run(argv, **kwargs):
+        assert argv[:2] == ["/selected/in-env", "docker"]
+        if argv[2:4] == ["image", "inspect"] and argv[-1] == "image:tag":
+            return image_id
+        assert image_id in argv and "image:tag" not in argv
+        if argv[2:4] == ["image", "inspect"]:
+            return json.dumps({"io.agensh.codex." + k + "-version": v for k, v in expected.items()})
+        assert "--network" in argv and "--pull" in argv
         return json.dumps(actual)
-    assert installed_codex_versions(['image:tag'],run)['image:tag'] == dict(actual,image_id='sha256:example')
-    actual['cli']='0.172.1'
-    with pytest.raises(ValueError,match='build ARG labels'):
-        installed_codex_versions(['image:tag'],run)
+
+    monkeypatch.setattr(prepare_launch.subprocess, "check_output", run)
+    pin = lambda: prepare_launch.pin_worker_image("image:tag", {}, Path("/selected"), "codex")
+    assert pin() == dict(expected, image_id=image_id, image="image:tag")
+    actual["cli"] = "0.172.1"
+    with pytest.raises(ValueError, match="build ARG labels"):
+        pin()
+
+
+def test_tag_derivation_precedes_pinning_and_failure_leaves_env_unchanged(tmp_path):
+    from tools.prepare_launch import pin_profile_images
+
+    team = team_config.load(MIXED)
+    f = tmp_path / "profile.env"
+    src = "AGENT_IMAGE=org/task:ref\nAGENT_IMAGE_CODEX=org/task:ref-codex\n"
+    f.write_text(src)
+    params = dict(line.split("=", 1) for line in src.splitlines())
+    ids = {k: "sha256:" + str(i) * 64 for i, k in enumerate(("copilot", "codex"), 1)}
+    seen = []
+
+    def pin(tag, kind):
+        seen.append((tag, kind))
+        if kind == "codex" and len(seen) == 2:
+            raise ValueError("missing image")
+        return {"image": tag, "image_id": ids[kind]}
+
+    with pytest.raises(ValueError, match="missing image"):
+        pin_profile_images(f, params, team, pin)
+    assert f.read_text() == src and params["AGENT_IMAGE"] == "org/task:ref"
+    receipt = pin_profile_images(f, params, team, pin)
+    assert seen == [("org/task:ref", "copilot"), ("org/task:ref-codex", "codex")] * 2
+    assert params == {"AGENT_IMAGE": ids["copilot"], "AGENT_IMAGE_CODEX": ids["codex"]}
+    assert {k: v["image_id"] for k, v in receipt.items()} == ids
 
 
 @pytest.mark.parametrize(

@@ -146,11 +146,12 @@ for task in $TASKS; do
     p="$(task_profile "$task")"; img="$(pv "$p" AGENT_IMAGE 2>/dev/null)"
     snapshot="$(pv "$p" AGENT_TEAM_SNAPSHOT)"
     if [ -n "$snapshot" ]; then
-        checks="$(python3 -B "$ROOT/tools/team_config.py" image-checks "$snapshot" "$img")" || exit 1
+        checks="$(python3 -B "$ROOT/tools/team_config.py" image-checks "$snapshot")" || exit 1
     else
-        checks="$img agent/entrypoint.sh /usr/local/bin/copilot-wrapped"
+        checks="AGENT_IMAGE agent/entrypoint.sh /usr/local/bin/copilot-wrapped"
     fi
-    while read -r image source binaries; do
+    while read -r key source binaries; do
+        image="$(pv "$p" "$key")"
         image_file_matches "$image" /opt/omcgitea/entrypoint.sh "$ROOT/$source" || {
             log "FATAL: $image does not bake this checkout's $source"; fail=1; }
         for binary in $binaries; do
@@ -159,9 +160,10 @@ for task in $TASKS; do
         done
     done <<< "$checks"
     if [ -n "$snapshot" ]; then
-        files="$(python3 -B "$ROOT/tools/team_config.py" image-files "$snapshot" "$img")" || exit 1
-        while read -r image target source; do
-            [ -n "$image" ] || continue
+        files="$(python3 -B "$ROOT/tools/team_config.py" image-files "$snapshot")" || exit 1
+        while read -r key target source; do
+            [ -n "$key" ] || continue
+            image="$(pv "$p" "$key")"
             image_file_matches "$image" "$target" "$ROOT/$source" || { log "FATAL: stale $image:$target"; fail=1; }
         done <<< "$files"
     fi

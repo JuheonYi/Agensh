@@ -73,7 +73,7 @@ suffix = os.environ.get("PROFILE_SUFFIX", "")
 if suffix:
     profile += f"-{suffix}"
 sys.path.insert(0, str(Path(root) / "tools"))
-from worker_runtimes import route_requirements
+from worker_runtimes import route_requirements, image_key, image_tags
 team = team_snapshot = None
 if os.environ.get("AGENT_CONFIG"):
     from team_config import fingerprint, load, write_snapshot
@@ -108,6 +108,7 @@ def password(key, n):
         return old[key]
     return "".join(secrets.choice(alnum) for _ in range(n))
 
+base_image = f"omcgitea-agent-{short}:{os.environ.get('AGENT_IMAGE_TAG') or 'pbench'}"
 keys = [
     ("ORG_NAME", "pbench"),
     ("PROFILE", profile),
@@ -127,11 +128,11 @@ keys = [
     ("PBENCH_WORKERS_PER_TEAM", workers),
     ("REPOS", "main"),
     ("MINI_ROUTER_STUCK_MS", 1200000),
-    ("AGENT_IMAGE", f"omcgitea-agent-{short}:{os.environ.get('AGENT_IMAGE_TAG') or 'pbench'}"),
     ("PBENCH_SUBNET_DEFAULT", f"10.{octet}.{sub}.0/{prefix}"),
     ("PBENCH_SUBNET_EGRESS", f"10.{octet}.{sub + units}.0/24"),
     ("PBENCH_SUBNET_EDGE", f"10.{octet}.{sub + units + 1}.0/24"),
 ]
+keys.extend((image_key(kind), tag) for kind, tag in image_tags(team['workers'] if team else [], base_image).items())
 if routes.upstream:
     keys.extend([
         ("PBENCH_LLM_UPSTREAM", os.environ["LLM_UPSTREAM"]),

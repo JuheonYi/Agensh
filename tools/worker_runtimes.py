@@ -96,9 +96,16 @@ def route_url(route):
     return f"http://{ROUTE_SERVICES[route]}:4180/v1"
 
 
-def versions(kinds):
-    result = {}
-    if "copilot" in kinds:
-        result["copilot"] = {"cli": "1.0.70"}
-    # Codex build args can differ by image. Only the live launcher records them.
-    return result
+def image_key(kind):
+    # AGENT_IMAGE is also the Actions runner image. Other runtime IDs never derive from that ID.
+    return 'AGENT_IMAGE' if kind == 'copilot' else 'AGENT_IMAGE_' + kind.upper()
+
+
+def compose_image_ref(kind):
+    key = image_key(kind)
+    return '${' + key + ':?' + key + ' required}'
+
+
+def image_tags(workers, base_tag):
+    kinds = dict.fromkeys(['copilot', *(selection(w)[0] for w in workers)])
+    return {kind: RUNTIMES[kind].image(base_tag) for kind in kinds}

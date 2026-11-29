@@ -11,10 +11,10 @@ import re
 import sys
 
 if __package__:
-    from .worker_runtimes import selection, versions, engine, route_requirements
+    from .worker_runtimes import selection, image_key, RUNTIMES, route_requirements
     from .llm.providers import resolve
 else:
-    from worker_runtimes import selection, versions, engine, route_requirements
+    from worker_runtimes import selection, image_key, RUNTIMES, route_requirements
     from llm.providers import resolve
 
 
@@ -54,8 +54,6 @@ def load(path):
     return {
         "version": 2 if extended else 1, "input": data, "workers": workers,
         "config_hash": fingerprint(workers)[:8], "team_slug": slug,
-        **({"runtime_versions": versions({w["runtime"] for w in workers})} if extended
-           else {"copilot_cli_version": "1.0.70"}),
         "resolver_sha256": {
             "team_config.py": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "providers.py": hashlib.sha256((Path(__file__).parent / "llm/providers.py").read_bytes()).hexdigest(),
@@ -128,14 +126,16 @@ def main():
             workers = read_snapshot(args.config)["workers"]
             if args.command == "activity":
                 for w in workers:
-                    print(w["agent"], engine(w).activity_dir)
+                    print(w["agent"], RUNTIMES[selection(w)[0]].activity_dir)
             else:
-                for spec in dict.fromkeys(map(engine, workers)):
+                for kind in dict.fromkeys(selection(w)[0] for w in workers):
+                    spec = RUNTIMES[kind]
+                    image = spec.image(str(args.output)) if args.output is not None else image_key(kind)
                     if args.command == "image-checks":
-                        print(spec.image(str(args.output)), spec.entrypoint, *spec.executables)
+                        print(image, spec.entrypoint, *spec.executables)
                     else:
                         for target, source in spec.image_files:
-                            print(spec.image(str(args.output)), target, source)
+                            print(image, target, source)
             return
         data = load(args.config)
         if args.command == "count":

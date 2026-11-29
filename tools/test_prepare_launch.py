@@ -7,12 +7,28 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1]
 TASK = "jgm__pandoc.5caad90"
 
 
 class LaunchTest(unittest.TestCase):
+    def test_worker_version_is_measured_from_the_pinned_image_not_team_or_tag(self):
+        from prepare_launch import pin_worker_image
+        image_id = "sha256:" + "7a"*32
+        with patch("prepare_launch.subprocess.check_output", side_effect=[
+                image_id + "\n", "GitHub Copilot CLI 1.0.116-5.\nRun 'copilot update' to check for updates.\n",
+        ]) as docker:
+            runtime = pin_worker_image("example:work", {}, Path("/fixture"))
+        self.assertEqual(runtime, {"image":"example:work", "image_id":image_id,
+                                   "copilot_cli_version":"1.0.116-5"})
+        self.assertIn(image_id, docker.call_args.args[0])
+        self.assertNotIn("example:work", docker.call_args.args[0])
+        with patch("prepare_launch.subprocess.check_output", side_effect=[image_id, "unknown runtime"]):
+            with self.assertRaisesRegex(ValueError, "cannot identify"):
+                pin_worker_image("example:work", {}, Path("/fixture"))
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -20,8 +36,9 @@ class LaunchTest(unittest.TestCase):
         self.storage = Path(tmp.name) / "disk" / "alternative-store"
         for name in (
             "Agensh/scripts/launch_single_node.sh", "Agensh/tools/prepare_launch.py",
-            "Agensh/config/teams/mixed-runtimes/config.json",
-            "Agensh/tools/worker_runtimes.py", "Agensh/scripts/pbench_gen_env.sh", "Agensh/Makefile",
+            "Agensh/config/teams/mixed-runtimes/config.json", "Agensh/tools/worker_runtimes.py",
+            "Agensh/tools/worker_profiling.py", "Agensh/agent/profiling.py",
+            "Agensh/scripts/pbench_gen_env.sh", "Agensh/Makefile",
             "Agensh/tools/gen-compose-prod.py", "Agensh/tools/team_config.py", "Agensh/tools/llm/providers.py",
             "Agensh/docker/docker-compose.pbench.yml", "Agensh/config/teams/sol1-luna15/config.json",
         ):
@@ -40,7 +57,7 @@ class LaunchTest(unittest.TestCase):
         helper.write_text('''#!/bin/sh
 infra=$(cd "$(dirname "$0")/.." && pwd)
 cd "$AGENSH_SOURCE_ROOT" || exit 92
-exec env HOME="$infra/home" DATA_ROOT="$infra/state" AGENSH_STORAGE_ROOT="${infra%/*}" "$@"
+exec env HOME="$infra/home" DATA_ROOT="$infra/state" TRAJ_ROOT="${infra%/*}/runs/trajectories" AGENSH_STORAGE_ROOT="${infra%/*}" "$@"
 ''')
         helper.chmod(0o700)
         registry = self.root / "ProgramBench/src/programbench/data/tasks" / TASK
@@ -195,6 +212,12 @@ exec env HOME="$infra/home" DATA_ROOT="$infra/state" AGENSH_STORAGE_ROOT="${infr
         self.assertIn("egress-proxy", services)
         self.assertNotIn("openai-egress", services)
 
+    def test_mixed_profile_rejected_before_launch_files_or_model_access(self):
+        res = self.invoke('--team', 'mixed-runtimes', '--profile', '--prepare-only', token=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('Copilot-only', res.stderr)
+        self.assertFalse((self.infra / 'launches').exists())
+
     def test_explicit_helpers_do_not_fall_back_to_machine_bin(self):
         alt = self.root / "other-helpers"
         alt.mkdir()
@@ -243,6 +266,31 @@ exec env HOME="$infra/home" DATA_ROOT="$infra/state" AGENSH_STORAGE_ROOT="${infr
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(list((self.infra / "launches").glob("*/launch.json"))), 1)
 
+    def test_profile_only_affects_workers_and_never_opens_store_during_prepare(self):
+        baseline = self.invoke("--prepare-only")
+        self.assertEqual(baseline.returncode, 0, baseline.stderr)
+        off = Path(baseline.stdout.splitlines()[0].removeprefix("Launch: "))
+        self.assertNotIn("AGENSH_PROFILE_NAME", next(off.glob("generated/_gen-prod.*")).read_text())
+        self.assertNotIn("profiler", json.loads((off / "launch.json").read_text()))
+        self.assertNotEqual(self.invoke("--profile", "--prepare-only").returncode, 0)
+        import hashlib
+        bundle=self.infra/'tools/worker-profiler'; files={}
+        for name in ('worker/agent-profiler','host/worker-observer','host/observer_manager.py','worker/plugin/hooks.json'):
+            f=bundle/name;f.parent.mkdir(parents=True,exist_ok=True);f.write_bytes(b'fixture')
+            files[name]=hashlib.sha256(f.read_bytes()).hexdigest()
+        (bundle/'manifest.json').write_text(json.dumps({'version':2,'files':files}))
+        result = self.invoke("--profile", "--prepare-only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        on = Path(result.stdout.splitlines()[0].removeprefix("Launch: "))
+        meta = json.loads((on / "launch.json").read_text())
+        store = self.storage / "runs/trajectories" / f"{TASK}.single-node.{on.name}" / "profiler"
+        self.assertEqual(meta["profiler"], {TASK: str(store)})
+        base = next(on.glob("generated/_gen-prod.*.yml")).read_text()
+        self.assertEqual(base.count("AGENSH_PROFILE_NAME:"), 16)
+        self.assertEqual(base.count(f"{store}:/profiler"), 16)
+        self.assertEqual(len(list((on / "profiler-control" / TASK).iterdir())), 16)
+        self.assertFalse(store.exists())
+
     def test_frozen_worker_start_stop_and_tampering(self):
         result = self.invoke("--prepare-only")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -285,18 +333,99 @@ exec env HOME="$infra/home" DATA_ROOT="$infra/state" AGENSH_STORAGE_ROOT="${infr
         self.assertNotEqual(self.invoke("--prepare-only", token=False).returncode, 0)
         self.assertFalse(any((self.infra / "launches").glob("*/launch.json")))
 
+    def test_mixed_live_receipt_and_frozen_compose_use_separate_runtime_ids(self):
+        config = self.root / "Agensh/config/teams/mixed-runtimes/config.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "agents": [
+                        {"model": "gpt-6.1-sol"},
+                        {"runtime": "codex", "route": "ghc", "model": "gpt-6.1-sol"},
+                    ]
+                }
+            )
+        )
+        self.wrapper.write_text("""#!/bin/sh
+case "$1:$2:$3" in
+  pwd:-P:) echo "$AGENSH_SOURCE_ROOT";;
+  docker:image:inspect)
+    case "$5:$6" in
+      *Config.Labels*) echo '{"io.agensh.codex.cli-version":"0.172.0","io.agensh.codex.acp-version":"2.12.1"}';;
+      *:omcgitea-agent-pandoc:test-codex) printf 'sha256:%064d\\n' 2;;
+      *) printf 'sha256:%064d\\n' 1;;
+    esac;;
+  docker:run:*) case "$*" in *copilot-wrapped*) echo 'GitHub Copilot CLI 1.0.116-5.';;
+                              *) echo '{"cli":"0.172.0","acp":"2.12.1"}';; esac;;
+  docker:network:ls|ss:-H:-ltn) :;;
+  env:*) exit 17;;
+  *) exit 91;;
+esac
+""")
+        result = self.invoke("--team", "mixed-runtimes")
+        self.assertEqual(result.returncode, 17, result.stderr)
+        (receipt_file,) = (self.storage / "runs/trajectories").glob("*/worker-runtime.json")
+        receipt = json.loads(receipt_file.read_text())
+        self.assertEqual(receipt["workers"], {"pbench-worker1": "copilot", "pbench-worker2": "codex"})
+        self.assertEqual(receipt["actions_runner"], "copilot")
+        a, b = [receipt["runtimes"][k]["image_id"] for k in ("copilot", "codex")]
+        self.assertNotEqual(a, b)
+        dest = Path(result.stdout.splitlines()[0].removeprefix("Launch: "))
+        (ef,) = (dest / "profiles").glob(".env.*")
+        (base,) = (dest / "generated").glob("_gen-prod.*.yml")
+        conf = json.loads(
+            subprocess.check_output(
+                [
+                    "docker",
+                    "compose",
+                    "-f",
+                    str(base),
+                    "-f",
+                    str(dest / "generated/pbench-overlay.yml"),
+                    "-f",
+                    str(dest / "generated/machine-overlay.yml"),
+                    "--env-file",
+                    str(ef),
+                    "config",
+                    "--format",
+                    "json",
+                ],
+                env=dict(
+                    os.environ,
+                    DOCKER_HOST="unix:///nonexistent/no-such-engine.sock",
+                    AGENT_IMAGE="wrong:tag",
+                    AGENT_IMAGE_CODEX="wrong:tag",
+                ),
+            )
+        )
+        self.assertEqual([conf["services"][f"agent-worker{i}"]["image"] for i in [1, 2]], [a, b])
+        self.assertTrue(
+            conf["services"]["act-runner"]["environment"]["GITEA_RUNNER_LABELS"].endswith("://" + a)
+        )
+        self.assertEqual(
+            json.loads((dest / "launch.json").read_text())["codex_images"][
+                "omcgitea-agent-pandoc:test-codex"
+            ]["image_id"],
+            b,
+        )
+
     def test_dispatch_without_running_live_services(self):
         # Replace *only this temporary workspace's* namespace wrapper.
         self.wrapper.write_text("""#!/bin/sh
 case "$1:$2" in
   pwd:-P) printf '%s\\n' "$AGENSH_SOURCE_ROOT"; exit 0 ;;
-  docker:image|docker:network|ss:-H) exit 0 ;;
+  docker:image) printf 'sha256:%064d\\n' 0; exit 0 ;;
+  docker:run) echo 'GitHub Copilot CLI 1.0.116-5.'; exit 0 ;;
+  docker:network|ss:-H) exit 0 ;;
   env:*) printf '%s\\n' "$@" > "$HOME/dispatch"; exit 17 ;;
   *) exit 91 ;;
 esac
 """)
         result = self.invoke()
         self.assertEqual(result.returncode, 17, result.stderr)
+        runtime, = (self.storage / "runs/trajectories").glob("*/worker-runtime.json")
+        self.assertEqual(json.loads(runtime.read_text()), {
+            "image": "omcgitea-agent-pandoc:test", "image_id": "sha256:" + "0"*64,
+            "copilot_cli_version": "1.0.116-5"})
         dest = Path(result.stdout.splitlines()[0].removeprefix("Launch: "))
         argv = (self.infra / "home/dispatch").read_text().splitlines()
         self.assertEqual(argv[-2:], ["bash", str(self.root / "Agensh/scripts/launch_single_node.sh")])
