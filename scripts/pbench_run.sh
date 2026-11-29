@@ -306,24 +306,39 @@ task_brief() {
         TASK="$TASK" REPO="$REPO" MM_TEAM_ID="$MM_TEAM_ID" TASK_CHANNEL_ID="$TASK_CHANNEL_ID"
 }
 
+post_deadline_reminder() {
+    local deadline="$1" lead="$2" template="$3"
+    local delay=$(( deadline - SECONDS - lead ))
+    (( delay >= 0 )) || return 0  # The target passed during ramp-up or the previous post.
+    (( delay == 0 )) || sleep "$delay"
+
+    local minutes=$(( lead / 60 )) seconds=$(( lead % 60 )) time_left="" message
+    if (( minutes > 0 )); then
+        time_left="$minutes minute"
+        (( minutes == 1 )) || time_left+="s"
+    fi
+    if (( seconds > 0 )); then
+        time_left+="${time_left:+ }$seconds second"
+        (( seconds == 1 )) || time_left+="s"
+    fi
+    if message="$(render_prompt "$PROMPTS_DIR/$template" TIME_LEFT="$time_left")" &&
+        mm_post "$TASK_CHANNEL_ID" "$message"; then
+        log "posted T-${lead}s reminder"
+    else
+        log "WARN: T-${lead}s reminder failed"
+    fi
+}
+
 deadline_reminder_loop() {
-    # Reminders are channel messages timed against the remaining run budget.
-    local secs="$1"
-    local t45=$(( secs - 45 * 60 ))
-    local t5=$((  secs - 5  * 60 ))
-    if [ "$t45" -gt 0 ]; then
-        sleep "$t45"
-        mm_post "$TASK_CHANNEL_ID" "$(render_prompt "$PROMPTS_DIR/deadline-45m.txt")" \
-            || log "WARN: T-45m reminder failed"
-        log "posted T-45m reminder"
-    fi
-    local rest=$(( t5 - (t45 > 0 ? t45 : 0) ))
-    if [ "$rest" -gt 0 ]; then
-        sleep "$rest"
-        mm_post "$TASK_CHANNEL_ID" "$(render_prompt "$PROMPTS_DIR/deadline-5m.txt")" \
-            || log "WARN: T-5m reminder failed"
-        log "posted T-5m reminder"
-    fi
+    local total_secs="$1" remaining_secs="$2"
+    local deadline=$(( SECONDS + remaining_secs ))
+    # Preserve the paper's 45- and 5-minute leads for a six-hour budget.
+    local wrap_up=$(( total_secs / 8 )) final=$(( total_secs / 72 ))
+    # Keep both targets distinct and before shutdown at one-second resolution.
+    (( wrap_up >= 2 )) || wrap_up=2
+    (( final >= 1 )) || final=1
+    post_deadline_reminder "$deadline" "$wrap_up" deadline-45m.txt
+    post_deadline_reminder "$deadline" "$final" deadline-5m.txt
 }
 
 wake_stagger_for() {
@@ -601,26 +616,26 @@ main() {
 
     push_seed_and_drive
 
-    local secs
-    secs="$(run_budget_seconds)"
+    local total_secs remaining_secs elapsed
+    total_secs="$(run_budget_seconds)"
+    remaining_secs="$total_secs"
     if [ -n "${PBENCH_RUN_T0:-}" ]; then
-        _elapsed=$(( $(date +%s) - PBENCH_RUN_T0 ))
-        [ "$_elapsed" -lt 0 ] && _elapsed=0
-        _remain="$(run_budget_remaining "$secs" "$_elapsed")"
-        log "agents working for ${HOURS}h (${secs}s); ${_elapsed}s spent waking, sleeping ${_remain}s"
-        secs="$_remain"
+        elapsed=$(( $(date +%s) - PBENCH_RUN_T0 ))
+        [ "$elapsed" -lt 0 ] && elapsed=0
+        remaining_secs="$(run_budget_remaining "$total_secs" "$elapsed")"
+        log "agents working for ${HOURS}h (${total_secs}s); ${elapsed}s spent waking, sleeping ${remaining_secs}s"
     else
-        log "agents working for ${HOURS}h (${secs}s); waiting…"
+        log "agents working for ${HOURS}h (${total_secs}s); waiting…"
     fi
     if [ -n "$WATCHDOG_PID" ]; then
         log "reusing pre-ramp idle watchdog (pid $WATCHDOG_PID)"
     else
-        worker_watchdog_loop "$secs" &
+        worker_watchdog_loop "$remaining_secs" &
         WATCHDOG_PID=$!
     fi
-    deadline_reminder_loop "$secs" &
+    deadline_reminder_loop "$total_secs" "$remaining_secs" &
     REMINDER_PID=$!
-    sleep "$secs"
+    sleep "$remaining_secs"
     stop_background_loops
     log "wall-clock budget elapsed; exporting + evaluating"
 
