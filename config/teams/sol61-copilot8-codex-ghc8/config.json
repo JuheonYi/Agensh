@@ -1,0 +1,6 @@
+{
+  "agents": [
+    {"count": 8, "model": "gpt-6.1-sol"},
+    {"count": 8, "runtime": "codex", "route": "ghc", "model": "gpt-6.1-sol"}
+  ]
+}

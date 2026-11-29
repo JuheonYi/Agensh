@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Common filesystem/resource settings only; never contacts or starts a daemon.
+set -euo pipefail
+helper_dir="$(cd "$(dirname "$0")" && pwd -P)"
+infra="${AGENSH_STORAGE_ROOT:+$AGENSH_STORAGE_ROOT/.infra}"
+infra="${infra:-$(dirname "$helper_dir")}"
+storage="${infra%/*}"
+code="${AGENSH_CODE_ROOT:?set AGENSH_CODE_ROOT to the parent of the source checkouts}"
+source_root="${AGENSH_SOURCE_ROOT-$code/Agensh}"
+[[ "$source_root" == /* && -d "$source_root" ]] || { echo "Invalid AGENSH_SOURCE_ROOT" >&2; exit 1; }
+cd -- "$source_root"
+exec env AGENSH_STORAGE_ROOT="$storage" HOME="$infra/home" \
+    DOCKER_HOST="unix://$infra/runtime/docker.sock" \
+    DOCKER_CONFIG="$infra/runtime/docker-client" \
+    UV_CACHE_DIR="$infra/cache/uv" \
+    UV_PYTHON_INSTALL_DIR="$infra/cache/python" \
+    UV_PROJECT_ENVIRONMENT="$infra/venvs/programbench" \
+    HF_HOME="$infra/cache/huggingface" \
+    PIP_CACHE_DIR="$infra/cache/pip" TMPDIR="$infra/tmp" \
+    PROGRAMBENCH_REPO="$code/ProgramBench" PROGRAMBENCH_BLOB_DIR="$storage/datasets" \
+    PBENCH_OUTPUT_DIR="$storage/runs/output" DATA_ROOT="$infra/state" \
+    TRAJ_ROOT="$storage/runs/trajectories" \
+    PBENCH_SLICE=agenshjuheon.slice \
+    PBENCH_REBOOT_GUARD_UNIT=agenshjuheon-reboot-guard.service \
+    PBENCH_CGROUP_PARENT=/agenshjuheon.slice/agenshjuheon-engine.service/containers \
+    ACT_JOB_LIMITS="--memory=8g --memory-swap=8g --cpus=4 --pids-limit=512 --cgroup-parent=/agenshjuheon.slice/agenshjuheon-engine.service/containers" \
+    COMPOSE_OVERLAY="-f docker/docker-compose.pbench.yml -f $infra/config/compose.override.yml" \
+    PATH="$PATH" "$@"

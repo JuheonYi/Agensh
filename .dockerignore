@@ -8,3 +8,5 @@ mini-router/dist
 out
 docker/_gen-prod.*.yml
 *.log
+
+.runtime-check/

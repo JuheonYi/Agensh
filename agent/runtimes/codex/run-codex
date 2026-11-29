@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /opt/agentrt/bin/node /opt/codex/node_modules/@openai/codex/bin/codex.js "$@"

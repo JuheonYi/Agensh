@@ -42,13 +42,19 @@ done
 
 creds="$HOME/.pbench-upstream.env"
 cred() { [ -r "$creds" ] && awk -F= -v k="$1" '$1==k{print substr($0, length(k) + 2); exit}' "$creds"; }
-LLM_UPSTREAM="${LLM_UPSTREAM:-$(cred LLM_UPSTREAM)}"
-LLM_UPSTREAM_TOKEN="${LLM_UPSTREAM_TOKEN:-$(cred LLM_UPSTREAM_TOKEN)}"
-REASONING_EFFORT="${REASONING_EFFORT:-$(cred REASONING_EFFORT)}"
-REASONING_EFFORT="${REASONING_EFFORT:-high}"
-[ -n "$LLM_UPSTREAM" ] && [ -n "$LLM_UPSTREAM_TOKEN" ] \
-    || { echo "FATAL: LLM_UPSTREAM and LLM_UPSTREAM_TOKEN must be set in $creds or the environment" >&2; exit 1; }
-export LLM_UPSTREAM LLM_UPSTREAM_TOKEN REASONING_EFFORT
+needs_upstream=1
+if [ -n "${AGENT_CONFIG:-}" ]; then
+    needs_upstream="$(python3 -B "$ROOT/tools/team_config.py" needs-upstream "$AGENT_CONFIG")" || exit 1
+fi
+if [ "$needs_upstream" = 1 ]; then
+    LLM_UPSTREAM="${LLM_UPSTREAM:-$(cred LLM_UPSTREAM)}"
+    LLM_UPSTREAM_TOKEN="${LLM_UPSTREAM_TOKEN:-$(cred LLM_UPSTREAM_TOKEN)}"
+    [ -n "$LLM_UPSTREAM" ] && [ -n "$LLM_UPSTREAM_TOKEN" ] || {
+        echo "FATAL: selected model route requires LLM_UPSTREAM and LLM_UPSTREAM_TOKEN" >&2; exit 1; }
+    export LLM_UPSTREAM LLM_UPSTREAM_TOKEN
+    REASONING_EFFORT="${REASONING_EFFORT:-$(cred REASONING_EFFORT)}"
+fi
+export REASONING_EFFORT="${REASONING_EFFORT:-high}"
 
 mkdir -p "$ENV_DIR"
 for task in $TASKS; do
@@ -66,13 +72,15 @@ profile = f"pbench-{mode}-{short}"
 suffix = os.environ.get("PROFILE_SUFFIX", "")
 if suffix:
     profile += f"-{suffix}"
-team_snapshot = None
+sys.path.insert(0, str(Path(root) / "tools"))
+from worker_runtimes import route_requirements
+team = team_snapshot = None
 if os.environ.get("AGENT_CONFIG"):
-    sys.path.insert(0, str(Path(root) / "tools"))
     from team_config import fingerprint, load, write_snapshot
     team = load(os.environ["AGENT_CONFIG"])
     team_snapshot = Path(os.environ.get("PBENCH_COMPOSE_DIR", str(Path(root) / "docker"))) / f"team.{profile}.{fingerprint(team)[:8]}.json"
     write_snapshot(team, team_snapshot)
+routes = route_requirements(team)
 http = port_base + idx * 10
 mm = http + 2
 if not 1 <= http <= 65533 or not 0 <= int(octet) <= 255:
@@ -116,13 +124,6 @@ keys = [
     ("SECRET_SERVICE_INTERNAL_AUTH", password("SECRET_SERVICE_INTERNAL_AUTH", 64)),
     ("MATTERMOST_ADMIN_USER", "mmadmin"),
     ("MATTERMOST_ADMIN_PASSWORD", password("MATTERMOST_ADMIN_PASSWORD", 23)),
-    ("ANTHROPIC_BASE_URL", os.environ.get("PBENCH_AGENT_BASE_URL") or "http://egress-proxy:4180"),
-    ("PBENCH_LLM_UPSTREAM", os.environ["LLM_UPSTREAM"]),
-    ("AGENT_KIND", "copilot"),
-    ("COPILOT_PROVIDER_TYPE", "openai"),
-    ("ANTHROPIC_MODEL", "gpt-5.6-sol"),
-    ("ANTHROPIC_API_KEY", "local-proxy-no-auth"),
-    ("UPSTREAM_AUTH_TOKEN", os.environ["LLM_UPSTREAM_TOKEN"]),
     ("PBENCH_WORKERS_PER_TEAM", workers),
     ("REPOS", "main"),
     ("MINI_ROUTER_STUCK_MS", 1200000),
@@ -130,21 +131,43 @@ keys = [
     ("PBENCH_SUBNET_DEFAULT", f"10.{octet}.{sub}.0/{prefix}"),
     ("PBENCH_SUBNET_EGRESS", f"10.{octet}.{sub + units}.0/24"),
     ("PBENCH_SUBNET_EDGE", f"10.{octet}.{sub + units + 1}.0/24"),
-    ("COPILOT_PROVIDER_WIRE_API", "responses"),
-    ("COPILOT_AGENT_REASONING_EFFORT", os.environ["REASONING_EFFORT"]),
-    ("COPILOT_PROVIDER_MAX_PROMPT_TOKENS", 272000),
-    ("UPSTREAM_AUTH_STYLE", "bearer"),
 ]
+if routes.upstream:
+    keys.extend([
+        ("PBENCH_LLM_UPSTREAM", os.environ["LLM_UPSTREAM"]),
+        ("UPSTREAM_AUTH_TOKEN", os.environ["LLM_UPSTREAM_TOKEN"]),
+        ("UPSTREAM_AUTH_STYLE", "bearer"),
+    ])
+if routes.copilot:
+    keys.extend([
+        ("AGENT_KIND", "copilot"),
+        ("COPILOT_PROVIDER_TYPE", "openai"),
+        ("ANTHROPIC_MODEL", "gpt-5.6-sol"),
+        ("ANTHROPIC_API_KEY", "local-proxy-no-auth"),
+        ("COPILOT_PROVIDER_WIRE_API", "responses"),
+        ("COPILOT_AGENT_REASONING_EFFORT", os.environ["REASONING_EFFORT"]),
+        ("COPILOT_PROVIDER_MAX_PROMPT_TOKENS", 272000),
+    ])
+    if routes.worker_base:
+        keys.append(("ANTHROPIC_BASE_URL", os.environ.get("PBENCH_AGENT_BASE_URL") or "http://egress-proxy:4180"))
 for key in ("MINI_ROUTER_IMAGE", "BOARD_IMAGE", "BOOTSTRAP_IMAGE", "SECRET_SERVICE_IMAGE"):
     if os.environ.get(key):
         keys.append((key, os.environ[key]))
 if team_snapshot:
-    if os.environ.get("PBENCH_AGENT_BASE_URL"):
+    if any(w.get("runtime", "copilot") != "copilot" for w in team["workers"]) and not os.environ.get("MINI_ROUTER_IMAGE"):
+        keys.append(("MINI_ROUTER_IMAGE", "omcgitea-mini-router:agent-extension"))
+    if routes.direct:
+        key_file = Path(os.environ.get("OPENAI_API_KEY_FILE", ""))
+        if (not key_file.is_absolute() or not key_file.is_file() or not os.access(key_file, os.R_OK)
+                or key_file.stat().st_mode & 0o077
+                or any(c.isspace() or c in "#$'\\\"" for c in str(key_file)) or not key_file.stat().st_size):
+            sys.exit("FATAL: openai route requires an absolute, owner-private, readable OPENAI_API_KEY_FILE")
+        keys.append(("OPENAI_API_KEY_FILE", str(key_file)))
+    if routes.worker_base and os.environ.get("PBENCH_AGENT_BASE_URL"):
         keys.append(("PBENCH_AGENT_BASE_URL", os.environ["PBENCH_AGENT_BASE_URL"]))
-    keys.extend([
-        ("AGENT_TEAM_SNAPSHOT", str(team_snapshot.resolve())),
-        ("AZURE_AUTH_DIR", os.environ.get("AZURE_CONFIG_DIR", str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".azure"))),
-    ])
+    keys.append(("AGENT_TEAM_SNAPSHOT", str(team_snapshot.resolve())))
+    if routes.azure or team["version"] == 1:
+        keys.append(("AZURE_AUTH_DIR", os.environ.get("AZURE_CONFIG_DIR", str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".azure"))))
 body = "".join(f"{k}={v}\n" for k, v in keys)
 tmp = f"{out}.tmp.{os.getpid()}"
 with open(tmp, "w") as f:

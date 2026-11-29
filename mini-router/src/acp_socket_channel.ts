@@ -17,6 +17,7 @@ export interface ACPSocketChannelOptions {
     set(sessionId: string): Promise<void>;
   };
   stuckMs?: number;
+  sessionTitle?: string;
   onLog?: (level: "info" | "warn" | "error", msg: string, err?: unknown) => void;
 }
 
@@ -276,6 +277,10 @@ export class ACPSocketChannel {
         const newId = ns.sessionId;
         if (!newId) throw new Error("acp newSession returned no sessionId");
         sessionId = newId;
+        if (this.opts.sessionTitle) {
+          // A deterministic title suppresses the adapter's extra inference on a different model.
+          await conn.extMethod("session/set_title", { sessionId: newId, title: this.opts.sessionTitle });
+        }
         await this.opts.sessionStore.set(newId);
       }
       const finalId = sessionId!;

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+helper_dir="$(cd "$(dirname "$0")" && pwd -P)"
+infra="${AGENSH_STORAGE_ROOT:+$AGENSH_STORAGE_ROOT/.infra}"
+infra="${infra:-$(dirname "$helper_dir")}"
+code="${AGENSH_CODE_ROOT:?set AGENSH_CODE_ROOT to the parent of the Agensh and ProgramBench checkouts}"
+pid=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["pid"])' "$infra/runtime/engine.json")
+actual=$(docker --host "unix://$infra/runtime/docker.sock" info --format '{{.DockerRootDir}}')
+[[ "$actual" == "$infra/docker" ]] || { echo "Wrong Docker daemon" >&2; exit 1; }
+source_root="${AGENSH_SOURCE_ROOT-$code/Agensh}"
+[[ "$source_root" == /* && -d "$source_root" ]] || { echo "Invalid AGENSH_SOURCE_ROOT" >&2; exit 1; }
+cd -- "$source_root"
+exec sudo -n nsenter --target "$pid" --mount --net --wdns="$source_root" \
+    setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+    env PATH="$PATH" AGENSH_CODE_ROOT="$code" AGENSH_SOURCE_ROOT="$source_root" AGENSH_STORAGE_ROOT="${infra%/*}" "$helper_dir/workspace-env" "$@"

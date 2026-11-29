@@ -352,3 +352,6 @@ out/
 /mcp_discipline.md
 /sop_v2_extra.md
 /sop_v3_director.md
+
+# Worktree-local, offline runtime validation artifacts
+/.runtime-check/

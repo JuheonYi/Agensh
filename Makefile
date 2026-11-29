@@ -32,7 +32,7 @@ ifeq ($(PBENCH_FROZEN_COMPOSE),1)
 override COMPOSE_OVERLAY := -f "$(PBENCH_COMPOSE_DIR)/pbench-overlay.yml" -f "$(PBENCH_COMPOSE_DIR)/machine-overlay.yml"
 else
 # For the low-level interface only: refresh after an input is edited.
-RENDER_INPUTS := $(ENV_FILE) tools/gen-compose-prod.py tools/team_config.py \
+RENDER_INPUTS := $(ENV_FILE) tools/gen-compose-prod.py tools/team_config.py tools/worker_runtimes.py tools/llm/providers.py \
                  $(shell sed -n 's/^AGENT_TEAM_SNAPSHOT=//p' "$(ENV_FILE)" 2>/dev/null)
 endif
 

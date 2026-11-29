@@ -58,6 +58,10 @@ shared context mechanism is adapted from [DeLM](https://github.com/yuzhenmao/DeL
 In our experiments, we integrate Agensh on top of the per-agent agentic loop
 of [Copilot harness](https://github.com/github/copilot-cli).
 
+## Optional team worker runtimes
+
+Existing teams still use Copilot. For per-worker Codex with either host coproxy (`ghc`) or direct OpenAI API egress, see the [runtime setup and offline verification guide](agent/runtimes/codex/README.md) and [mixed team example](config/teams/mixed-runtimes/config.json).
+
 ## Reproducing the experiments
 
 This release includes a single-node team setup using Docker Compose and a

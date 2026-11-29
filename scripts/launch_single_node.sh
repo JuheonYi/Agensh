@@ -56,11 +56,6 @@ for task in $TASKS; do
     img="$(pv "$p" AGENT_IMAGE)"
     [ -n "$img" ] || { log "FATAL: .env.$p AGENT_IMAGE missing"; fail=1; continue; }
     sudo docker image inspect "$img" >/dev/null 2>&1 || { log "FATAL: image missing: $img"; fail=1; }
-    sudo docker run --rm --network none --entrypoint sh "$img" -c 'test -x /usr/local/bin/copilot-wrapped' \
-        2>/dev/null || { log "FATAL: $img has no copilot-wrapped"; fail=1; }
-
-    k="$(pv "$p" AGENT_KIND)"
-    [ "$k" = "copilot" ] || { log "FATAL: .env.$p AGENT_KIND=$k expected copilot"; fail=1; }
     if [ -n "$(pv "$p" AGENT_TEAM_SNAPSHOT)" ]; then
         python3 - "$ROOT" "$(pv "$p" AGENT_TEAM_SNAPSHOT)" "${AGENT_CONFIG:-}" "$WORKERS" <<'PY' || fail=1
 import sys
@@ -75,6 +70,7 @@ if not sys.argv[3] or load(sys.argv[3]) != team:
 PY
     else
     [ -z "${AGENT_CONFIG:-}" ] || { log "FATAL: .env.$p has no frozen team config — regenerate it with AGENT_CONFIG"; fail=1; }
+    [ "$(pv "$p" AGENT_KIND)" = copilot ] || { log "FATAL: invalid legacy runtime"; fail=1; }
     m="$(pv "$p" ANTHROPIC_MODEL)"
     [ "$m" = "gpt-5.6-sol" ] || { log "FATAL: .env.$p ANTHROPIC_MODEL=$m expected gpt-5.6-sol"; fail=1; }
     w="$(pv "$p" COPILOT_PROVIDER_WIRE_API)"
@@ -148,11 +144,26 @@ fi
 
 for task in $TASKS; do
     p="$(task_profile "$task")"; img="$(pv "$p" AGENT_IMAGE 2>/dev/null)"
-    if image_file_matches "$img" /opt/omcgitea/entrypoint.sh "$ROOT/agent/entrypoint.sh"; then
-        log "image OK: $img bakes this checkout's agent/entrypoint.sh"
+    snapshot="$(pv "$p" AGENT_TEAM_SNAPSHOT)"
+    if [ -n "$snapshot" ]; then
+        checks="$(python3 -B "$ROOT/tools/team_config.py" image-checks "$snapshot" "$img")" || exit 1
     else
-        log "FATAL: ${img:-$p has no AGENT_IMAGE, which} does not bake this checkout's agent/entrypoint.sh -- rebuild it: TASKS=$task bash scripts/pbench_build_pertask_images.sh"
-        fail=1
+        checks="$img agent/entrypoint.sh /usr/local/bin/copilot-wrapped"
+    fi
+    while read -r image source binaries; do
+        image_file_matches "$image" /opt/omcgitea/entrypoint.sh "$ROOT/$source" || {
+            log "FATAL: $image does not bake this checkout's $source"; fail=1; }
+        for binary in $binaries; do
+            sudo docker run --pull never --rm --network none --entrypoint test "$image" -x "$binary" || {
+                log "FATAL: $image missing $binary"; fail=1; }
+        done
+    done <<< "$checks"
+    if [ -n "$snapshot" ]; then
+        files="$(python3 -B "$ROOT/tools/team_config.py" image-files "$snapshot" "$img")" || exit 1
+        while read -r image target source; do
+            [ -n "$image" ] || continue
+            image_file_matches "$image" "$target" "$ROOT/$source" || { log "FATAL: stale $image:$target"; fail=1; }
+        done <<< "$files"
     fi
 done
 

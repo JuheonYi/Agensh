@@ -1,0 +1,7 @@
+{
+  "agents": [
+    {"count": 1, "model": "gpt-5.4"},
+    {"count": 1, "runtime": "codex", "route": "ghc", "model": "gpt-5.4"},
+    {"count": 1, "runtime": "codex", "route": "openai", "model": "gpt-5.4"}
+  ]
+}

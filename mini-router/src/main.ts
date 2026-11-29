@@ -95,13 +95,17 @@ async function main(): Promise<void> {
   if (recovered > 0) log("warn", `recovered ${recovered} stuck 'sending' rows → pending`);
 
   const stuckMs = Number(process.env.MINI_ROUTER_STUCK_MS ?? "0") || undefined;
+  const kind = process.env.AGENT_KIND ?? "copilot";
+  const route = process.env.WORKER_ROUTE;
+  const sessionKey = `acp_session_id:${kind}${route ? `:${route}` : ""}`;
   const channel = new ACPSocketChannel({
     socketPath: env.acpSocketPath,
     cwd: "/work",
+    ...(process.env.ACP_SESSION_TITLE ? { sessionTitle: process.env.ACP_SESSION_TITLE } : {}),
     onLog: (lvl, msg, err) => log(`acp.${lvl}`, msg, err),
     sessionStore: {
-      get: () => store.getKv(env.agent, "acp_session_id:copilot"),
-      set: (sessionId) => store.setKv(env.agent, "acp_session_id:copilot", sessionId),
+      get: () => store.getKv(env.agent, sessionKey),
+      set: (sessionId) => store.setKv(env.agent, sessionKey, sessionId),
     },
     stuckMs,
   });

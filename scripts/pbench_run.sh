@@ -506,7 +506,13 @@ worker_watchdog_loop() {
     local agents_root="${DATA_ROOT}/${PROFILE}/agents"
     local dedup_dir="${OUT_DIR}/${TASK}/_watchdog"
     mkdir -p "$dedup_dir"
-    local start now elapsed
+    local snapshot mapping name dir start now elapsed
+    local -A activity_dirs=()
+    snapshot=$(sed -n 's/^AGENT_TEAM_SNAPSHOT=//p' "$ENV_FILE")
+    if [ -n "$snapshot" ]; then
+        mapping=$(python3 -B "$ROOT/tools/team_config.py" activity "$snapshot") || return 1
+        while read -r name dir; do activity_dirs["$name"]="$dir"; done <<< "$mapping"
+    fi
     start=$(date +%s)
     if ! sudo -n true 2>/dev/null; then
         log "WARN: watchdog cannot sudo -n; agent turn logs are 0700 ACP_CHILD_UID, so every worker will read as busy and NO idle nudge will ever fire"
@@ -527,12 +533,9 @@ worker_watchdog_loop() {
         for agent_dir in "$agents_root"/${ORG_NAME}-*worker*; do
             [ -d "$agent_dir" ] || continue
             worker_name="$(basename "$agent_dir")"
-            local copilot_dir="$agent_dir/home/.copilot/session-state"
-            # Native session-log modification times are the liveness signal.
-            local scan=()
-            [ -d "$copilot_dir" ] && scan+=("$copilot_dir")
-            [ ${#scan[@]} -gt 0 ] || continue
-            last_mtime=$(sudo -n find "${scan[@]}" -type f -name '*.jsonl' \
+            local activity_dir="$agent_dir/home/${activity_dirs[$worker_name]:-.copilot/session-state}"
+            # Native persisted session activity, not the mere existence of a process.
+            last_mtime=$(sudo -n find "$activity_dir" -type f -name '*.jsonl' \
                 -printf '%T@\n' 2>/dev/null | sort -rn | head -1 | cut -d. -f1 || true)
             [ -n "$last_mtime" ] || continue
             idle=$((now - last_mtime))

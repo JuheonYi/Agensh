@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 
 from ..team_config import load
+from ..worker_runtimes import route_requirements
 from .providers import SCOPE, azure_url
 
 
@@ -39,7 +40,10 @@ def probe(worker, profile, credential=None):
             max_completion_tokens=2048, reasoning_effort=worker["reasoning_effort"],
         )
         path = "/chat/completions"
-    if worker["endpoint"]:
+    route = worker.get("route", "legacy")
+    if route == "openai":
+        url = "https://api.openai.com" + path
+    elif worker["endpoint"]:
         if worker["provider_type"] == "azure":
             path = f"/openai/deployments/{worker['wire_model']}{path}?api-version={worker['api_version']}"
         else:
@@ -48,8 +52,15 @@ def probe(worker, profile, credential=None):
     else:
         url = profile["PBENCH_LLM_UPSTREAM"].rstrip("/") + path
 
+    if route == "ghc":
+        with urllib.request.urlopen(profile["PBENCH_LLM_UPSTREAM"].rstrip("/") + "/health", timeout=10) as res:
+            if "copilot_headers" not in json.load(res):
+                raise ValueError("ghc upstream is not a coproxy gateway")
+
     def request(body):
-        if worker["endpoint"]:
+        if route == "openai":
+            headers = {"Authorization": "Bearer " + Path(profile["OPENAI_API_KEY_FILE"]).read_text().strip()}
+        elif worker["endpoint"]:
             headers = {"Authorization": f"Bearer {credential.get_token(SCOPE).token}"}
         else:
             key = "api-key" if profile.get("UPSTREAM_AUTH_STYLE") == "api-key" else "Authorization"
@@ -103,7 +114,7 @@ def main():
     args = parser.parse_args()
     team, profile = load(args.config), profile_values(args.profile)
     credential, credential_errors = None, ()
-    if any(w["endpoint"] for w in team["workers"]):
+    if route_requirements(team).azure:
         from azure.core.exceptions import ClientAuthenticationError
         from azure.identity import DefaultAzureCredential
         credential = DefaultAzureCredential(exclude_managed_identity_credential=True)
@@ -111,16 +122,16 @@ def main():
     failed, seen = False, set()
     try:
         for worker in team["workers"]:
-            key = (worker["model"], worker["endpoint"])
+            key = (worker["model"], worker["endpoint"], worker.get("route", "legacy"))
             if key in seen:
                 continue
             seen.add(key)
             try:
                 probe(worker, profile, credential)
-                print(f"OK: {worker['model']} / {worker['endpoint'] or 'existing Copilot proxy'} / tool round trip", flush=True)
+                print(f"OK: {worker['model']} / {worker['endpoint'] or worker.get('route', 'legacy')} / tool round trip", flush=True)
             except (ValueError, OSError) as error:
                 failed = True
-                print(f"FAILED: {worker['model']} / {worker['endpoint'] or 'existing Copilot proxy'}: {error}", file=sys.stderr, flush=True)
+                print(f"FAILED: {worker['model']} / {worker['endpoint'] or worker.get('route', 'legacy')}: {error}", file=sys.stderr, flush=True)
             except credential_errors:
                 failed = True
                 print(f"FAILED: {worker['model']}: Azure credential acquisition failed", file=sys.stderr, flush=True)

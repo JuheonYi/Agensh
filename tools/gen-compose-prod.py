@@ -7,6 +7,7 @@ import hashlib
 import json
 
 from team_config import read_snapshot
+from worker_runtimes import ROUTE_SERVICES, engine, route_requirements, route_url, selection
 
 TEAM = read_snapshot(os.environ["AGENT_TEAM_SNAPSHOT"]) if os.environ.get("AGENT_TEAM_SNAPSHOT") else None
 
@@ -17,6 +18,19 @@ if TEAM and WORKERS_PER_TEAM != len(TEAM["workers"]):
 ALL_AGENTS = [f"worker{w}" for w in range(1, WORKERS_PER_TEAM + 1)]
 
 # Shared anchors keep model settings, limits and board access identical across workers.
+COPILOT_ENV = '''x-agent-env: &agent-env-base
+  <<: *worker-env
+  ANTHROPIC_BASE_URL: "${ANTHROPIC_BASE_URL:?ANTHROPIC_BASE_URL required}"
+  ANTHROPIC_MODEL: "${ANTHROPIC_MODEL:-gpt-5.6-sol}"
+  ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:?ANTHROPIC_API_KEY required}"
+  AGENT_KIND: "${AGENT_KIND:-copilot}"
+  COPILOT_PROVIDER_TYPE: "${COPILOT_PROVIDER_TYPE:-openai}"
+  COPILOT_PROVIDER_WIRE_API: "${COPILOT_PROVIDER_WIRE_API:-}"
+  COPILOT_AGENT_REASONING_EFFORT: "${COPILOT_AGENT_REASONING_EFFORT:-}"
+  COPILOT_PROVIDER_MAX_PROMPT_TOKENS: "${COPILOT_PROVIDER_MAX_PROMPT_TOKENS:-}"
+
+'''
+
 HEADER = '''
 name: omcgitea
 
@@ -31,17 +45,9 @@ x-agent: &agent-base
   extra_hosts:
     - "host.docker.internal:host-gateway"
 
-x-agent-env: &agent-env-base
+x-worker-env: &worker-env
   GITEA_HOST: "http://gitea:3000"
-  ANTHROPIC_BASE_URL: "${ANTHROPIC_BASE_URL:?ANTHROPIC_BASE_URL required}"
-  ANTHROPIC_MODEL: "${ANTHROPIC_MODEL:-gpt-5.6-sol}"
-  ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:?ANTHROPIC_API_KEY required}"
   JOBS: "${JOBS:-8}"
-  AGENT_KIND: "${AGENT_KIND:-copilot}"
-  COPILOT_PROVIDER_TYPE: "${COPILOT_PROVIDER_TYPE:-openai}"
-  COPILOT_PROVIDER_WIRE_API: "${COPILOT_PROVIDER_WIRE_API:-}"
-  COPILOT_AGENT_REASONING_EFFORT: "${COPILOT_AGENT_REASONING_EFFORT:-}"
-  COPILOT_PROVIDER_MAX_PROMPT_TOKENS: "${COPILOT_PROVIDER_MAX_PROMPT_TOKENS:-}"
   GITEA_ORG: "${ORG_NAME:?ORG_NAME required}"
   MATTERMOST_HOST: "http://mattermost:8065"
   ACP_CHILD_UID: "10000"
@@ -50,6 +56,7 @@ x-agent-env: &agent-env-base
   BOARD_SERVICE_URL: "http://board-service:8660"
   BOARD_IDS: "pbench-top"
 
+__COPILOT_ENV__
 x-mini-router: &mini-router-base
   cgroup_parent: "${PBENCH_CGROUP_PARENT:-pbench.slice}"
   mem_limit: 8g
@@ -377,10 +384,62 @@ ROUTER_BLOCK = '''
       retries: 6
 '''
 
+# This component is emitted only for teams that use the existing upstream.
+UPSTREAM_EGRESS = r'''
+  egress-proxy:
+    # Inject the real model credential here; workers use a local proxy credential.
+    image: python:3.13-slim
+    restart: unless-stopped
+    cgroup_parent: pbench.slice
+    networks:
+      - default
+      - egress
+    environment:
+      UPSTREAM: "${PBENCH_LLM_UPSTREAM:?PBENCH_LLM_UPSTREAM required (the real LLM VM)}"
+      LISTEN_PORT: "4180"
+      LISTEN_HOST: "0.0.0.0"
+      UPSTREAM_AUTH_TOKEN: "${UPSTREAM_AUTH_TOKEN:-}"
+      UPSTREAM_AUTH_STYLE: "${UPSTREAM_AUTH_STYLE:-bearer}"
+      UPSTREAM_RETRY_ATTEMPTS: "${UPSTREAM_RETRY_ATTEMPTS:-4}"
+    volumes:
+      - ../scripts/strip_metadata_proxy.py:/opt/strip_metadata_proxy.py:ro
+    command: ["python3", "/opt/strip_metadata_proxy.py"]
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request,sys; urllib.request.urlopen('http://127.0.0.1:4180/healthz', timeout=2); sys.exit(0)\" 2>/dev/null || python3 -c \"import socket,sys; s=socket.socket(); s.settimeout(2); sys.exit(0 if s.connect_ex(('127.0.0.1',4180))==0 else 1)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+'''
+
+# Only workers opting into the paid route share its internal interface.
+OPENAI_EGRESS = '''
+  openai-egress:
+    image: python:3.13-slim
+    restart: unless-stopped
+    cgroup_parent: "${PBENCH_CGROUP_PARENT:-pbench.slice}"
+    networks: [direct-workers, egress]
+    environment:
+      OPENAI_ALLOWED_MODELS: __MODELS__
+    volumes:
+      - ../tools/llm/openai_egress.py:/opt/openai_egress.py:ro
+      - "${OPENAI_API_KEY_FILE:?openai route requires OPENAI_API_KEY_FILE}:/run/secrets/openai-key:ro"
+    command: ["python3", "-B", "/opt/openai_egress.py"]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4180/healthz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+'''
+
+def provider_fields(worker):
+    return {k: v for k, v in worker.items() if k not in ("agent", "runtime", "route")}
+
+
 def team_overrides(worker):
     provider = worker["endpoint"]
     service = "llm-" + hashlib.sha256(
-        json.dumps({k: v for k, v in worker.items() if k != "agent"}, sort_keys=True).encode()
+        json.dumps(provider_fields(worker), sort_keys=True).encode()
     ).hexdigest()[:10]
     base = f"http://{service}:4180"
     if provider and worker["provider_type"] == "openai":
@@ -404,7 +463,12 @@ def build():
     # Bootstrap identities, board membership and service names use the same worker list.
     agents_csv = ",".join(f"${{ORG_NAME}}-{s}" for s in ALL_AGENTS)
     out = []
-    out.append(HEADER)
+    routes = route_requirements(TEAM)
+    copilot_env = COPILOT_ENV if routes.copilot else ''
+    if not routes.worker_base:
+        # Explicit Azure endpoints supply their own per-worker base URL.
+        copilot_env = '\n'.join(line for line in copilot_env.splitlines() if not line.startswith('  ANTHROPIC_BASE_URL:'))
+    out.append(HEADER.replace('__COPILOT_ENV__', copilot_env))
     members = ",\n".join(f'          "${{ORG_NAME}}-{s}"' for s in ALL_AGENTS)
     out.append(INFRA.replace("{AGENTS_CSV}", agents_csv)
                .replace("{BOARD_MEMBERS}", members))
@@ -412,9 +476,21 @@ def build():
         block = AGENT_BLOCK.replace("__SHORT__", short)
         if TEAM:
             worker = TEAM["workers"][index]
-            environment, service = team_overrides(worker)
-            block = block.replace("      <<: *agent-env-base\n", "      <<: *agent-env-base\n" + environment)
-            if worker["endpoint"]:
+            kind, route = selection(worker)
+            if kind == "copilot":
+                environment, service = team_overrides(worker)
+                block = block.replace("      <<: *agent-env-base\n", "      <<: *agent-env-base\n" + environment)
+            else:
+                service = ROUTE_SERVICES[route]
+                values = {"AGENT_KIND": kind, "WORKER_ROUTE": route, "WORKER_MODEL": worker["model"],
+                          "WORKER_BASE_URL": route_url(route), "WORKER_EFFORT": worker["reasoning_effort"]}
+                block = block.replace("      <<: *agent-env-base\n", "      <<: *worker-env\n" + "".join(
+                    f"      {k}: {json.dumps(v)}\n" for k, v in values.items()))
+                image = engine(worker).image("${AGENT_IMAGE:?AGENT_IMAGE required}")
+                block = block.replace("    <<: *agent-base\n", f'    <<: *agent-base\n    image: "{image}"\n')
+                if route == "openai":
+                    block = block.replace("    depends_on:", "    networks: [default, direct-workers]\n    depends_on:", 1)
+            if worker["endpoint"] or route != "legacy":
                 block = block.replace("    depends_on:\n", f"    depends_on:\n      {service}:\n        condition: service_healthy\n", 1)
         out.append(block)
     if TEAM:
@@ -424,7 +500,7 @@ def build():
             if not worker["endpoint"] or service in services:
                 continue
             services.add(service)
-            provider = json.dumps({k: v for k, v in worker.items() if k != "agent"})
+            provider = json.dumps(provider_fields(worker))
             out.append(f'''
   {service}:
     image: omcgitea-azure-egress:local
@@ -443,8 +519,28 @@ def build():
       timeout: 3s
       retries: 12
 ''')
-    for short in ALL_AGENTS:
-        out.append(ROUTER_BLOCK.replace("__SHORT__", short))
+    if routes.upstream:
+        out.append(UPSTREAM_EGRESS)
+    if routes.direct:
+        models = sorted({w["wire_model"] for w in TEAM["workers"] if w.get("route") == "openai"})
+        out.append(OPENAI_EGRESS.replace("__MODELS__", json.dumps(json.dumps(models))))
+    # A site overlay may adjust either gateway's resources. Keep an unselected
+    # gateway's partial override outside the active model (no image or credentials).
+    for inactive in sorted(set(ROUTE_SERVICES.values()) - routes.gateways):
+        out.append(f"\n  {inactive}:\n    profiles: [unselected-model-route]\n")
+    for i, short in enumerate(ALL_AGENTS):
+        block = ROUTER_BLOCK.replace("__SHORT__", short)
+        if TEAM and TEAM["workers"][i].get("runtime", "copilot") != "copilot":
+            w = TEAM["workers"][i]
+            kind, route = selection(w)
+            extra = f"      AGENT_KIND: {kind}\n      WORKER_ROUTE: {route}\n"
+            if engine(w).fixed_title:
+                extra += f'      ACP_SESSION_TITLE: "${{ORG_NAME}}-{short}"\n'
+            block = block.replace("      <<: *mini-router-env-base\n", "      <<: *mini-router-env-base\n" + extra)
+        out.append(block)
+    out.append("\nnetworks:\n  egress: {}\n")
+    if routes.direct:
+        out.append("  direct-workers: { internal: true }\n")
     return "".join(out)
 
 if __name__ == "__main__":
