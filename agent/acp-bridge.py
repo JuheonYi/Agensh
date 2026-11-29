@@ -25,6 +25,17 @@ if child_uid == 0:
 state_root = Path(os.environ.get('AGENT_HOME', '/opt/data')).absolute()
 archive = begin(state_root)
 stopping = threading.Event()
+profile_name = os.environ.get('AGENSH_PROFILE_NAME')
+profile_status = None
+profile_prepared = False
+if profile_name:
+    import profiling
+    profile_status = profiling.Status(archive)
+    try:
+        child_cmd = [*child_cmd, *profiling.prepare(child_uid, child_gid)]
+        profile_prepared = True
+    except Exception as error:
+        profile_status.fail(error)
 connections = set()
 connection_lock = threading.Lock()
 
@@ -53,6 +64,10 @@ def stop_processes(proc):
                 try:
                     uid = next(line.split()[1] for line in path.read_text().splitlines() if line.startswith('Uid:'))
                     if int(uid) == child_uid:
+                        if profile_name and (path.parent / 'cgroup').read_bytes() != Path('/proc/self/cgroup').read_bytes():
+                            # The external network reader shares our PID number
+                            # space, not our container. It is not a worker child.
+                            continue
                         os.kill(int(path.parent.name), sig)
                 except (FileNotFoundError, ProcessLookupError):
                     pass
@@ -69,6 +84,7 @@ def stop_processes(proc):
 
 def serve(client, peer):
     proc = None
+    observer = None
     try:
         for attempt in range(1, 4):
             if stopping.is_set():
@@ -84,6 +100,11 @@ def serve(client, peer):
                     stopping.wait(2 * attempt)
         if proc is None:
             return
+        if profile_prepared:
+            try:
+                observer = profiling.attach(proc.pid, child_uid, child_gid, profile_name, profile_status)
+            except Exception as error:
+                profile_status.fail(error)
         pending = {}
         condition = threading.Condition()
         writer = threading.Lock()
@@ -116,7 +137,9 @@ def serve(client, peer):
                         message = json.loads(line)
                         if 'id' in message and 'method' not in message:
                             with condition:
-                                pending.pop(message['id'], None)
+                                prompt_session = pending.pop(message['id'], None)
+                                if observer is not None and prompt_session is not None and 'result' in message:
+                                    observer.turn_finished()
                                 condition.notify_all()
                     except (ValueError, KeyError, TypeError):
                         pass
@@ -136,7 +159,8 @@ def serve(client, peer):
         to_child.start()
         to_client.start()
         while proc.poll() is None and not stopping.is_set() and not disconnected.wait(0.1):
-            pass
+            if observer is not None and observer.proc.poll() is not None and not profile_status.reason:
+                profile_status.fail("profiler exited before its worker")
         if proc.poll() is None:
             with condition:
                 sessions = set(pending.values())
@@ -170,6 +194,11 @@ def serve(client, peer):
     finally:
         if proc is not None and proc.poll() is None:
             stop_processes(proc)
+        if observer is not None:
+            try:
+                observer.finish()
+            except Exception as error:
+                profile_status.fail(error)
         client.close()
         with connection_lock:
             connections.discard(threading.current_thread())
@@ -208,11 +237,15 @@ finally:
         thread.join(timeout=max(0, deadline - time.monotonic()))
     try:
         if any(thread.is_alive() for thread in threads):
+            if profile_status:
+                profile_status.fail('worker shutdown did not finish before archive deadline')
             raise RuntimeError('ACP shutdown did not finish before the archive deadline')
         stop_processes(None)
         save(archive, state_root / 'home', Path('/work'))
         print('[acp-bridge] final HOME/workspace archive complete', file=sys.stderr, flush=True)
     finally:
+        if profile_status:
+            profile_status.finish()
         try:
             os.unlink(sock_path)
         except FileNotFoundError:

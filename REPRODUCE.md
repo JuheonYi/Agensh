@@ -110,6 +110,45 @@ a different filesystem receives a protected copy instead. Workers still mount
 only the individual binary read-only. Existing archives are never rewritten.
 `--prepare-only` does not populate this cache or contact Docker's daemon.
 
+**Optional per-worker recording:** add `--profile` to the same launcher command.
+Provision the profiler-owned Linux worker bundle at `$STORAGE/.infra/tools/worker-profiler/`
+(see `tools/worker_bundle/README.md` in the agent-profiler checkout). Its v1 manifest
+and SHA-256s, not its CLI help text, define the deployment contract. `--profile
+--prepare-only` validates the assets and Compose without starting observers or agents.
+Without `--profile` no profiler, helper or observer manager is required.
+
+The bridge still starts the original Copilot process and forwards ACP. It supplies
+only the PID, per-worker name and common data store to `attach`. `ready` is not a
+recording: the first successful prompt must be followed by verified `bound` status.
+Setup/hook errors, early observer exit and finalization timeout mark **observation**
+incomplete; they do not prevent saving the native HOME and `/work` archive or
+running the normal evaluator. The independent measurement receipt is `profiler.json`
+next to each boot manifest; `profiling-status.json` in the trajectory records the
+experiment exit code and measurement outcome. `recording_complete` is the worker's
+finalization receipt; `recording_verified` verifies the named sessions/segments against
+their raw DB and current analysis DB. Neither implies complete I/O. `complete` also
+requires per-segment CPU/RSS/disk/network coverage. The per-metric `gaps` are Unix-time
+intervals; zero-valued counters count as observed. Gaps include missing worker frames,
+missing measurements on observed children, and sampling stalls; short-lived processes
+never observed by the sampler cannot be certified. Reconnects may create multiple segments.
+Coverage is checked **after** ordinary evaluation; it does not change benchmark scores.
+An incomplete requested measurement
+is reported as a launch failure after preservation. `web-ui --data-root "$R"`
+lists the workers' separate DBs under `R=$STORAGE/runs/trajectories/<task>.single-node.<run-id>/profiler`.
+Treat that shared experimental store as private; it is not an isolation boundary
+against hostile same-UID worker code.
+
+With the optional Linux kernel helper installed **on the host**, the profiler's
+launch-scoped observer manager connects the existing Disk and Network collectors
+through separate scoped sockets. The deployment owner needs its ordinary sudo and
+Docker access; no root manager or Docker socket is given to a worker. `worker/`
+is mounted read-only and `host/` is never mounted. Worker private control state
+stays under the launch directory. Without a verified counter source that metric
+is unavailable, never synthesized as zero. Neither model routing nor grading uses
+these sockets. To exercise the real 2-worker, mock-inference acceptance test
+(including measured payloads, wrong-scope denial and observer removal), use
+`python3 -B tests/profiled_workers/run.py "$STORAGE"` on this installation.
+
 The machine's `.infra/config/launch.json` defines the public upstream URL,
 worker proxy base URL and local worker image tag. Put `LLM_UPSTREAM_TOKEN`
 in `.infra/home/.pbench-upstream.env` (mode 600) or supply it in the caller's

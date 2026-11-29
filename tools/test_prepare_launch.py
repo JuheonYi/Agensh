@@ -20,6 +20,7 @@ class LaunchTest(unittest.TestCase):
         self.storage = Path(tmp.name) / "disk" / "alternative-store"
         for name in (
             "Agensh/scripts/launch_single_node.sh", "Agensh/tools/prepare_launch.py",
+            "Agensh/tools/worker_profiling.py", "Agensh/agent/profiling.py",
             "Agensh/scripts/pbench_gen_env.sh", "Agensh/Makefile",
             "Agensh/tools/gen-compose-prod.py", "Agensh/tools/team_config.py", "Agensh/tools/llm/providers.py",
             "Agensh/docker/docker-compose.pbench.yml", "Agensh/config/teams/sol1-luna15/config.json",
@@ -39,7 +40,7 @@ class LaunchTest(unittest.TestCase):
         helper.write_text('''#!/bin/sh
 infra=$(cd "$(dirname "$0")/.." && pwd)
 test -d "$AGENSH_CODE_ROOT/Agensh" || exit 92
-exec env HOME="$infra/home" DATA_ROOT="$infra/state" AGENSH_STORAGE_ROOT="${infra%/*}" "$@"
+exec env HOME="$infra/home" DATA_ROOT="$infra/state" TRAJ_ROOT="${infra%/*}/runs/trajectories" AGENSH_STORAGE_ROOT="${infra%/*}" "$@"
 ''')
         helper.chmod(0o700)
         registry = self.root / "ProgramBench/src/programbench/data/tasks" / TASK
@@ -106,6 +107,31 @@ exec env HOME="$infra/home" DATA_ROOT="$infra/state" AGENSH_STORAGE_ROOT="${infr
                                 "LLM_UPSTREAM_TOKEN": "fixture"}, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(list((self.infra / "launches").glob("*/launch.json"))), 1)
+
+    def test_profile_only_affects_workers_and_never_opens_store_during_prepare(self):
+        baseline = self.invoke("--prepare-only")
+        self.assertEqual(baseline.returncode, 0, baseline.stderr)
+        off = Path(baseline.stdout.splitlines()[0].removeprefix("Launch: "))
+        self.assertNotIn("AGENSH_PROFILE_NAME", next(off.glob("generated/_gen-prod.*")).read_text())
+        self.assertNotIn("profiler", json.loads((off / "launch.json").read_text()))
+        self.assertNotEqual(self.invoke("--profile", "--prepare-only").returncode, 0)
+        import hashlib
+        bundle=self.infra/'tools/worker-profiler'; files={}
+        for name in ('worker/agent-profiler','host/worker-observer','host/observer_manager.py','worker/plugin/hooks.json'):
+            f=bundle/name;f.parent.mkdir(parents=True,exist_ok=True);f.write_bytes(b'fixture')
+            files[name]=hashlib.sha256(f.read_bytes()).hexdigest()
+        (bundle/'manifest.json').write_text(json.dumps({'version':2,'files':files}))
+        result = self.invoke("--profile", "--prepare-only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        on = Path(result.stdout.splitlines()[0].removeprefix("Launch: "))
+        meta = json.loads((on / "launch.json").read_text())
+        store = self.storage / "runs/trajectories" / f"{TASK}.single-node.{on.name}" / "profiler"
+        self.assertEqual(meta["profiler"], {TASK: str(store)})
+        base = next(on.glob("generated/_gen-prod.*.yml")).read_text()
+        self.assertEqual(base.count("AGENSH_PROFILE_NAME:"), 16)
+        self.assertEqual(base.count(f"{store}:/profiler"), 16)
+        self.assertEqual(len(list((on / "profiler-control" / TASK).iterdir())), 16)
+        self.assertFalse(store.exists())
 
     def test_frozen_worker_start_stop_and_tampering(self):
         result = self.invoke("--prepare-only")

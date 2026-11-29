@@ -28,6 +28,7 @@ def cli():
     p.add_argument("--team", required=True, help="Agensh/config/teams/<name>/config.json")
     p.add_argument("--task", required=True, action="append", help="ProgramBench instance ID (repeatable)")
     p.add_argument("--minutes", required=True, type=int, help="Inference budget per task")
+    p.add_argument("--profile", action="store_true", help="Record the Copilot workers of each task in its trajectory/profiler directory")
     p.add_argument("--prepare-only", action="store_true",
                    help="Generate private files and validate Compose locally; no containers, model calls or evaluation")
     a = p.parse_args()
@@ -191,9 +192,22 @@ def main():
         generated = Path(options["PBENCH_COMPOSE_DIR"])
         shutil.copyfile(SOURCE / "docker/docker-compose.pbench.yml", generated / "pbench-overlay.yml")
         shutil.copyfile(infra / "config/compose.override.yml", generated / "machine-overlay.yml")
+        profiler_program = None
+        if args.profile:
+            from worker_profiling import stage, prepare_worker_paths
+            profiler_program = stage(infra)
+        stores, scopes = {}, []
         ports, networks, images = set(), set(), set()
         for task in args.task:
-            ps, ns, ims = render(task, resolved, options, prepare)
+            render_env = prepare
+            if profiler_program is not None:
+                store = Path(env['TRAJ_ROOT']) / f'{task}.single-node.{rid}' / 'profiler'
+                stores[task] = str(store)
+                spec, worker_scopes = prepare_worker_paths(launch, task, options['PROFILE_SUFFIX'],
+                                                         resolved['workers'], store, profiler_program, SOURCE)
+                scopes.extend(worker_scopes)
+                render_env = prepare | {'AGENSH_PROFILE_SPEC': json.dumps(spec)}
+            ps, ns, ims = render(task, resolved, options, render_env)
             if ports & ps or any(a.overlaps(b) for a in ns for b in networks):
                 raise ValueError("generated tasks have overlapping ports or subnets")
             ports.update(ps)
@@ -202,6 +216,7 @@ def main():
         (launch / "launch.json").write_text(json.dumps({
             "run_id": rid, "team": args.team, "tasks": args.task, "minutes": args.minutes,
             "storage_root": str(storage),
+            **({"profiler": stores} if args.profile else {}),
             "profile_suffix": options["PROFILE_SUFFIX"], "ports": sorted(ports),
             "networks": sorted(map(str, networks)), "prepare_only": args.prepare_only,
         }, indent=2) + "\n")
@@ -210,8 +225,18 @@ def main():
             return 0
         env.pop("LLM_UPSTREAM_TOKEN", None)
         check_live(ports, networks, images, env, infra)
-        return subprocess.call([str(infra / "bin/in-env"), "env", *[f"{k}={v}" for k, v in options.items()],
-                                "bash", "scripts/launch_single_node.sh"], env=env, cwd=SOURCE)
+        for store in stores.values():
+            Path(store).mkdir(mode=0o700, parents=True, exist_ok=False)
+        command = [str(infra/'bin/in-env'), 'env', *[f'{k}={v}' for k,v in options.items()],
+                   'bash', 'scripts/launch_single_node.sh']
+        if not args.profile:
+            return subprocess.call(command, env=env, cwd=SOURCE)
+        from worker_profiling import observers, report_measurements
+        with observers(profiler_program, scopes, launch, env) as manager:
+            rc = subprocess.call(command, env=env, cwd=SOURCE)
+        report_measurements(stores, [w['agent'] for w in resolved['workers']], rc, manager.returncode,
+                            profiler_program / "worker/agent-profiler")
+        return rc
 
 
 if __name__ == "__main__":

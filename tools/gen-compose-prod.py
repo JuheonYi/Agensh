@@ -416,6 +416,9 @@ def build():
             block = block.replace("      <<: *agent-env-base\n", "      <<: *agent-env-base\n" + environment)
             if worker["endpoint"]:
                 block = block.replace("    depends_on:\n", f"    depends_on:\n      {service}:\n        condition: service_healthy\n", 1)
+        if os.environ.get("AGENSH_PROFILE_SPEC"):
+            from worker_profiling import worker_block
+            block = worker_block(block, json.loads(os.environ['AGENSH_PROFILE_SPEC']), worker, index+1, len(ALL_AGENTS))
         out.append(block)
     if TEAM:
         services = set()
