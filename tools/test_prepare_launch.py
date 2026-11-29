@@ -7,12 +7,28 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 BASE = Path(__file__).resolve().parents[2]
 TASK = "jgm__pandoc.5caad90"
 
 
 class LaunchTest(unittest.TestCase):
+    def test_worker_version_is_measured_from_the_pinned_image_not_team_or_tag(self):
+        from prepare_launch import pin_worker_image
+        image_id = "sha256:" + "7a"*32
+        with patch("prepare_launch.subprocess.check_output", side_effect=[
+                image_id + "\n", "GitHub Copilot CLI 1.0.116-5.\nRun 'copilot update' to check for updates.\n",
+        ]) as docker:
+            runtime = pin_worker_image("example:work", {}, Path("/fixture"))
+        self.assertEqual(runtime, {"image":"example:work", "image_id":image_id,
+                                   "copilot_cli_version":"1.0.116-5"})
+        self.assertIn(image_id, docker.call_args.args[0])
+        self.assertNotIn("example:work", docker.call_args.args[0])
+        with patch("prepare_launch.subprocess.check_output", side_effect=[image_id, "unknown runtime"]):
+            with self.assertRaisesRegex(ValueError, "cannot identify"):
+                pin_worker_image("example:work", {}, Path("/fixture"))
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -179,13 +195,19 @@ exec env HOME="$infra/home" DATA_ROOT="$infra/state" TRAJ_ROOT="${infra%/*}/runs
         # Replace *only this temporary workspace's* namespace wrapper.
         self.wrapper.write_text("""#!/bin/sh
 case "$1:$2" in
-  docker:image|docker:network|ss:-H) exit 0 ;;
+  docker:image) printf 'sha256:%064d\\n' 0; exit 0 ;;
+  docker:run) echo 'GitHub Copilot CLI 1.0.116-5.'; exit 0 ;;
+  docker:network|ss:-H) exit 0 ;;
   env:*) printf '%s\\n' "$@" > "$HOME/dispatch"; exit 17 ;;
   *) exit 91 ;;
 esac
 """)
         result = self.invoke()
         self.assertEqual(result.returncode, 17, result.stderr)
+        runtime, = (self.storage / "runs/trajectories").glob("*/worker-runtime.json")
+        self.assertEqual(json.loads(runtime.read_text()), {
+            "image": "omcgitea-agent-pandoc:test", "image_id": "sha256:" + "0"*64,
+            "copilot_cli_version": "1.0.116-5"})
         dest = Path(result.stdout.splitlines()[0].removeprefix("Launch: "))
         argv = (self.infra / "home/dispatch").read_text().splitlines()
         self.assertEqual(argv[-2:], ["bash", "scripts/launch_single_node.sh"])

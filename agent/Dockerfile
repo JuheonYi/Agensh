@@ -43,13 +43,9 @@ RUN export PATH=/opt/agentrt/bin:$PATH \
         @github/copilot@${COPILOT_CLI_VERSION} \
     && test -x /opt/copilot-cli/node_modules/.bin/copilot
 
-# Resolve Copilot's entry point and force it to use the bundled Node binary.
-RUN entry="$(/opt/agentrt/bin/node -e "console.log(require.resolve('@github/copilot/package.json'))" 2>/dev/null || true)"; \
-    pkgdir="$(dirname "${entry:-/opt/copilot-cli/node_modules/@github/copilot/package.json}")"; \
-    bin="$(/opt/agentrt/bin/node -e "const p=require('${pkgdir}/package.json');const b=p.bin;console.log(typeof b==='string'?b:Object.values(b)[0])")"; \
-    printf '%s\n' '#!/bin/sh' "exec /opt/agentrt/bin/node ${pkgdir}/${bin} \"\$@\"" > /usr/local/bin/copilot-wrapped; \
-    chmod +x /usr/local/bin/copilot-wrapped; \
-    HOME=/tmp/cv COPILOT_HOME=/tmp/cv/.copilot /usr/local/bin/copilot-wrapped --no-auto-update --version
+COPY agent/copilot-wrapped.sh /usr/local/bin/copilot-wrapped
+COPY agent/probe_copilot.py /opt/copilot-cli/probe_copilot.py
+RUN --network=none chmod 0755 /usr/local/bin/copilot-wrapped && python3 -B /opt/copilot-cli/probe_copilot.py
 
 COPY board-service/mcp.cjs /opt/mcp-board.cjs
 COPY prompts/agents.txt       /opt/omcgitea/prompts/agents.md

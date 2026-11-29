@@ -266,7 +266,7 @@ def init():
             },
         },
     )
-    assert r["agentInfo"]["version"] == "1.0.70"
+    assert r["agentInfo"]["version"] == env["COPILOT_CLI_VERSION"]
 
 
 def prompt(sid, text):
@@ -337,6 +337,25 @@ finally:
     assert rc == 0
     receipt = next(Path("/opt/data/shutdown").glob("*/profiler.json"))
     print("SEALED", json.dumps(json.loads(receipt.read_text())), flush=True)
+    with (cop / "session-state" / sid / "events.jsonl").open() as stream:
+        events = [json.loads(line) for line in stream]
+    start = next(e["data"] for e in events if e["type"] == "session.start")
+    assert start["copilotVersion"] == env["COPILOT_CLI_VERSION"]
+    policy_path = Path("/opt/copilot-cli/acp-remote-policy")
+    if policy_path.is_file() and policy_path.read_text().strip() == "verified-default-off":
+        assert start.get("remoteSteerable") is False
+    usage = []
+    for event in events:
+        if event["type"] == "session.remote_steerable_changed":
+            assert event["data"].get("remoteSteerable") is False
+        if event["type"] == "session.usage_record":
+            data = event["data"]
+            u = data["usage"]
+            key = u.get("apiCallId") or (data.get("apiCallIdFromUsageId") is True
+                                         and u["accounting"]["usageId"])
+            assert key
+            usage.append([key, u["duration"]])
+    print("RUNTIME", json.dumps({"version": start["copilotVersion"], "usage": usage}), flush=True)
 
 for proof in Path("/tmp").glob("io-*.json"):
     print("IO", name, proof.stem, proof.read_text(), flush=True)

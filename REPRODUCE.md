@@ -112,7 +112,7 @@ only the individual binary read-only. Existing archives are never rewritten.
 
 **Optional per-worker recording:** add `--profile` to the same launcher command.
 Provision the profiler-owned Linux worker bundle at `$STORAGE/.infra/tools/worker-profiler/`
-(see `tools/worker_bundle/README.md` in the agent-profiler checkout). Its v1 manifest
+(see `tools/worker_bundle/README.md` in the agent-profiler checkout). Its v2 manifest
 and SHA-256s, not its CLI help text, define the deployment contract. `--profile
 --prepare-only` validates the assets and Compose without starting observers or agents.
 Without `--profile` no profiler, helper or observer manager is required.
@@ -148,6 +148,10 @@ is unavailable, never synthesized as zero. Neither model routing nor grading use
 these sockets. To exercise the real 2-worker, mock-inference acceptance test
 (including measured payloads, wrong-scope denial and observer removal), use
 `python3 -B tests/profiled_workers/run.py "$STORAGE"` on this installation.
+Both installed and candidate bundles use the same acceptance criterion: each
+worker needs a nonempty native set of request IDs and durations matching its DB.
+`verification.json` keeps the resource checks separate; absent LLM evidence
+(`NOT_VERIFIED`, as with 1.0.70) or mismatched evidence cannot pass full acceptance.
 
 The machine's `.infra/config/launch.json` defines the public upstream URL,
 worker proxy base URL and local worker image tag. Put `LLM_UPSTREAM_TOKEN`
@@ -353,6 +357,23 @@ writes per-task logs plus `out/pertask-build/summary.txt`. Require
 `board=True copilot=yes` in each successful result.
 `JOBS` limits build concurrency; use one build at a time on a shared host.
 The helper builds worker images only and requires the base artifact above.
+
+To select another pinned Copilot CLI, set `COPILOT_CLI_VERSION` and a **new**
+`TAG` on the worker build (for example `COPILOT_CLI_VERSION=1.0.116-5
+TAG=copilot-1.0.116-5`). This does not rebuild ProgramBench cleanrooms or
+change previous images. The build checks the actual CLI version using ACP.
+It preserves the explicit `--no-remote` option where supported; for a CLI
+which explicitly rejects that option as removed, the build must instead
+observe `remoteSteerable=false` in a fresh native ACP session. Unknown
+startup errors or unverified remote settings fail the build.
+
+Set `AGENT_IMAGE_TAG` in the storage root's `.infra/config/launch.json` to
+select the validated tag. On a real managed launch the worker tag is
+resolved to an immutable local image ID before Compose inputs are sealed.
+`worker-runtime.json` in each task trajectory contains the original image
+reference, that ID and the CLI version reported by that image. Team snapshots
+describe worker/model assignments and no longer guess a runtime version.
+`--prepare-only` remains offline and does not invent an image ID or version.
 Bootstrap, secret-service and the optional Azure gateway have Compose build
 definitions, but are not built during startup. Prepare them explicitly with
 `make build PROFILE=...` or the corresponding `docker build` in the dedicated

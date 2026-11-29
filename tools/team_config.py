@@ -48,7 +48,6 @@ def load(path):
     return {
         "version": 1, "input": data, "workers": workers,
         "config_hash": fingerprint(workers)[:8], "team_slug": slug,
-        "copilot_cli_version": "1.0.70",
         "resolver_sha256": {
             "team_config.py": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "providers.py": hashlib.sha256((Path(__file__).parent / "llm/providers.py").read_bytes()).hexdigest(),

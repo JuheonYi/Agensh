@@ -9,8 +9,8 @@ import tempfile
 import time
 from pathlib import Path
 
-if len(sys.argv) != 2:
-    sys.exit("usage: run.py PROVISIONED_STORAGE_ROOT")
+if len(sys.argv) not in (2, 4):
+    sys.exit("usage: run.py PROVISIONED_STORAGE_ROOT [CANDIDATE_IMAGE CANDIDATE_BUNDLE]")
 v = Path(__file__).resolve().parent
 src = v.parents[1]
 st = Path(sys.argv[1]).resolve(strict=True)
@@ -54,7 +54,10 @@ for f in (fixture, *fixture.rglob("*")):
 sys.path.insert(0, str(src / "tools"))
 from worker_profiling import stage
 
-bundle = stage(st / ".infra")
+image = (sys.argv[2] if len(sys.argv) == 4 else "omcgitea-agent-pandoc:" +
+         json.loads((st / ".infra/config/launch.json").read_text())["AGENT_IMAGE_TAG"])
+image = subprocess.check_output(docker + ["image", "inspect", "--format", "{{.Id}}", image], text=True).strip()
+bundle = Path(sys.argv[3]).resolve(strict=True) if len(sys.argv) == 4 else stage(st / ".infra")
 project = "scope-" + tmp.name.split(".")[-1].lower()
 specs = []
 ps = {}
@@ -158,7 +161,7 @@ try:
                 "AGENSH_PROFILE_NAME=" + w,
                 "--entrypoint",
                 "python3",
-                "omcgitea-agent-pandoc:mixed-team",
+                image,
                 "-B",
                 "-",
             ],
@@ -215,7 +218,7 @@ for metric in ('disk','network'):
             f"type=bind,src={specs[0]['endpoint']},dst=/run/profiler-io,readonly",
             "--entrypoint",
             "python3",
-            "omcgitea-agent-pandoc:mixed-team",
+            image,
             "-B",
             "-c",
             foreign,

@@ -7,6 +7,7 @@ import urllib.request
 import os
 import subprocess
 from pathlib import Path
+from llm_evidence import compare_calls
 
 t = Path(sys.argv[1]).resolve()
 r = t / "data"
@@ -59,6 +60,12 @@ for f in r.glob("recordings/*/*/recording.sqlite"):
         for row in db.execute("select data from segments order by key")
     ]
     log = (w / (n + ".log")).read_text().splitlines()
+    runtime = json.loads(next(line[8:] for line in log if line.startswith("RUNTIME ")))
+    llm = compare_calls(runtime["usage"], db.execute("""SELECT json_extract(e.envelope,'$.llm.request_id'),
+                                      json_extract(e.envelope,'$.llm.server_ms')
+                                   FROM llm_calls c JOIN event_records e
+                                   ON c.segment=e.segment AND c.end_event=e.id
+                                   WHERE json_extract(e.envelope,'$.llm.request_id') IS NOT NULL"""))
     receipt = json.loads(next(line[7:] for line in log if line.startswith("SEALED ")))
     assert receipt["status"] == "complete"
     assert {(ref["provider"],ref["session"],ref["segment"]) for ref in receipt["recordings"]} == {
@@ -148,6 +155,8 @@ for f in r.glob("recordings/*/*/recording.sqlite"):
                 }
             )
     summary[n] = {
+        "cli_version": runtime["version"],
+        **llm,
         "segments": len(segs),
         "idle_samples": idle,
         "unavailable_without_observer": missing,
@@ -173,13 +182,16 @@ finally:
     p.terminate()
     p.wait(timeout=10)
 res = {
+    "complete": all(worker["llm_status"] == "PASS" for worker in summary.values()),
     "build": subprocess.check_output([binary, "build-id"], text=True).strip(),
     "store": str(r),
     "workers": summary,
     "web_ui_sessions": 2,
     "integrity": "raw and analysis quick_check OK",
-    "engine": "actual Copilot 1.0.70, local mock inference; no external model or grading",
+    "engine": "actual Copilot ACP, local mock inference; no external model or grading",
     "unrelated_worker_counts": False,
 }
 print(json.dumps(res, indent=2))
 (t / "verification.json").write_text(json.dumps(res, indent=2) + "\n")
+if not res["complete"]:
+    raise SystemExit("per-call LLM evidence incomplete or mismatched; see verification.json")

@@ -86,12 +86,36 @@ def machine_env(infra):
     return {k: settings[k] for k in keys if k in settings} | machine | {"PYTHONDONTWRITEBYTECODE": "1"}
 
 
-def render(task, expected, options, env):
+def pin_worker_image(ref, env, infra):
+    """Resolve the tag once; inspect and launch the same immutable worker bytes."""
+    def docker(*argv):
+        return subprocess.check_output([str(infra / "bin/in-env"), "docker", *argv],
+                                       env=env, text=True, timeout=60).strip()
+    image_id = docker("image", "inspect", "--format", "{{.Id}}", ref)
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        raise ValueError(f"invalid worker image ID: {ref}")
+    output = docker("run", "--rm", "--network", "none", "--pull", "never",
+                    "--entrypoint", "/usr/local/bin/copilot-wrapped", image_id, "--no-auto-update", "--version")
+    match = re.search(r"^GitHub Copilot CLI (\d+\.\d+\.\d+(?:-[\w.-]+?)?)\.?\s*$", output, re.MULTILINE)
+    if not match:
+        raise ValueError(f"cannot identify Copilot CLI in {ref}")
+    return {"image": ref, "image_id": image_id, "copilot_cli_version": match[1]}
+
+
+def render(task, expected, options, env, live_infra=None):
     short = re.sub(r"[^a-z0-9-]", "", task.split("__", 1)[-1].split(".", 1)[0])
     profile = f"pbench-single-node-{short}-{options['PROFILE_SUFFIX']}"
     profiles, generated = Path(options["ENV_DIR"]), Path(options["PBENCH_COMPOSE_DIR"])
     ef = profiles / (".env." + profile)
     params = dict(line.split("=", 1) for line in ef.read_text().splitlines() if line and not line.startswith("#"))
+    runtime = None
+    if live_infra is not None:
+        runtime = pin_worker_image(params["AGENT_IMAGE"], env, live_infra)
+        lines = ef.read_text().splitlines()
+        i = lines.index("AGENT_IMAGE=" + params["AGENT_IMAGE"])
+        params["AGENT_IMAGE"] = runtime["image_id"]
+        lines[i] = "AGENT_IMAGE=" + params["AGENT_IMAGE"]
+        ef.write_text("\n".join(lines) + "\n")
     if team_config.read_snapshot(params["AGENT_TEAM_SNAPSHOT"]) != expected:
         raise ValueError(f"team snapshot mismatch: {profile}")
     subprocess.run(["make", "-s", "check-env", "render-pbench-base", f"PROFILE={profile}"],
@@ -128,7 +152,7 @@ def render(task, expected, options, env):
     return ({int(params[k]) for k in ("EDGE_HTTP_PORT", "EDGE_MM_PORT")},
             {ipaddress.ip_network(params["PBENCH_SUBNET_" + k]) for k in ("DEFAULT", "EDGE", "EGRESS")},
             {service["image"] for service in config["services"].values() if "image" in service}
-            | {"programbench/" + task.replace("__", "_1776_", 1) + ":" + params["PBENCH_CLEANROOM_TAG"]})
+            | {"programbench/" + task.replace("__", "_1776_", 1) + ":" + params["PBENCH_CLEANROOM_TAG"]}, runtime)
 
 
 def check_live(ports, networks, images, env, infra):
@@ -196,7 +220,7 @@ def main():
         if args.profile:
             from worker_profiling import stage, prepare_worker_paths
             profiler_program = stage(infra)
-        stores, scopes = {}, []
+        stores, scopes, runtimes = {}, [], {}
         ports, networks, images = set(), set(), set()
         for task in args.task:
             render_env = prepare
@@ -207,7 +231,9 @@ def main():
                                                          resolved['workers'], store, profiler_program, SOURCE)
                 scopes.extend(worker_scopes)
                 render_env = prepare | {'AGENSH_PROFILE_SPEC': json.dumps(spec)}
-            ps, ns, ims = render(task, resolved, options, render_env)
+            ps, ns, ims, runtime = render(task, resolved, options, render_env, None if args.prepare_only else infra)
+            if runtime is not None:
+                runtimes[task] = runtime
             if ports & ps or any(a.overlaps(b) for a in ns for b in networks):
                 raise ValueError("generated tasks have overlapping ports or subnets")
             ports.update(ps)
@@ -227,6 +253,12 @@ def main():
         check_live(ports, networks, images, env, infra)
         for store in stores.values():
             Path(store).mkdir(mode=0o700, parents=True, exist_ok=False)
+        for task, runtime in runtimes.items():
+            trajectory = Path(env['TRAJ_ROOT']) / f'{task}.single-node.{rid}'
+            trajectory.mkdir(parents=True, exist_ok=True)
+            with (trajectory / "worker-runtime.json").open("x") as f:
+                json.dump(runtime, f, indent=2)
+                f.write("\n")
         command = [str(infra/'bin/in-env'), 'env', *[f'{k}={v}' for k,v in options.items()],
                    'bash', 'scripts/launch_single_node.sh']
         if not args.profile:
