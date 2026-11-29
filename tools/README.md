@@ -102,9 +102,12 @@ The hash includes worker order and endpoint/provider settings. Repeated models
 are aggregated in the name only, not in worker assignments.
 
 Before a task starts, its exact mapping, input config, CLI version and resolver
-hashes are saved as `trajectories/<task>.single-node.<run-ID>/team_config.json`.
-No authentication material is included. This is the only additional trajectory
-file. Replay and cached metrics use this archived mapping, never current presets.
+hashes are saved as `<trajectory-dir>/<task>.single-node.<run-ID>/team_config.json`.
+`--trajectory-dir` only selects the archive destination; relative paths start
+under `<storage-root>/runs/` (default: `trajectories/`).
+No authentication material is included. Replay and cached metrics use this
+archived mapping, never current presets. Custom destinations also carry a small
+`launch.json` for offline duration and evaluation lookup.
 New replays go to `analysis/reports/replays/<run-ID>/<task>-n<N>.html`; old runs keep their
 existing layout and have no inferred model assignment. Activity rows show
 worker/model labels; performance legends identify the team and its settings

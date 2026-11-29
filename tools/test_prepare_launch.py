@@ -92,6 +92,7 @@ exec env HOME="$infra/home" DATA_ROOT="$infra/state" TRAJ_ROOT="${infra%/*}/runs
         self.assertIn("--prepare-only", help_text)
         self.assertIn("--storage-root", help_text)
         self.assertIn("--team-config PATH", help_text)
+        self.assertIn("--trajectory-dir PATH", help_text)
         self.assertFalse((self.infra / "launches").exists())
 
     def test_mixed_prepare_with_private_direct_gateway(self):
@@ -355,6 +356,33 @@ exec env HOME="$infra/home" DATA_ROOT="$infra/state" TRAJ_ROOT="${infra%/*}/runs
         self.assertEqual(len(list((on / "profiler-control" / TASK).iterdir())), 16)
         self.assertFalse(store.exists())
 
+    def test_explicit_trajectory_dirs_only_change_archive_destination(self):
+        self.bundle(4)
+        runs = self.storage / "runs"
+        for arg, root in [("trajectories/comparison", runs / "trajectories/comparison"),
+                          (str(self.root / "other disk"), self.root / "other disk")]:
+            with self.subTest(path=arg):
+                result = self.invoke("--trajectory-dir", arg, "--profile", "--prepare-only")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                launch = Path(result.stdout.splitlines()[0].removeprefix("Launch: "))
+                meta = json.loads((launch / "launch.json").read_text())
+                store = root / f"{TASK}.single-node.{launch.name}" / "profiler"
+                self.assertEqual(launch.parent, self.infra / "launches")
+                self.assertEqual(meta["storage_root"], str(self.storage))
+                self.assertEqual(meta["trajectory_dir"], str(root))
+                self.assertEqual(meta["profiler"], {TASK: str(store)})
+                self.assertEqual(next(launch.glob("generated/_gen-prod.*.yml")).read_text().count(f"{store}:/profiler"), 16)
+                self.assertFalse(root.exists())
+
+    def test_invalid_trajectory_dir_fails_before_launch(self):
+        not_a_dir = self.root / "file"
+        not_a_dir.touch()
+        for arg in ["../escape", str(not_a_dir)]:
+            result = self.invoke("--trajectory-dir", arg, "--prepare-only")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--trajectory-dir", result.stderr)
+        self.assertFalse((self.infra / "launches").exists())
+
     def test_frozen_worker_start_stop_and_tampering(self):
         result = self.invoke("--prepare-only")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -484,16 +512,21 @@ case "$1:$2" in
   *) exit 91 ;;
 esac
 """)
-        result = self.invoke()
+        result = self.invoke("--trajectory-dir", "archived/example")
         self.assertEqual(result.returncode, 17, result.stderr)
-        runtime, = (self.storage / "runs/trajectories").glob("*/worker-runtime.json")
+        trajectory_root = self.storage / "runs/archived/example"
+        runtime, = trajectory_root.glob("*/worker-runtime.json")
         self.assertEqual(json.loads(runtime.read_text()), {
             "image": "omcgitea-agent-pandoc:test", "image_id": "sha256:" + "0"*64,
             "copilot_cli_version": "1.0.116-5"})
         dest = Path(result.stdout.splitlines()[0].removeprefix("Launch: "))
+        self.assertEqual(runtime.parent.name, f"{TASK}.single-node.{dest.name}")
+        self.assertEqual(json.loads((runtime.parent / "launch.json").read_text()), {
+            "run_id": dest.name, "tasks": [TASK], "minutes": 90, "storage_root": str(self.storage)})
         argv = (self.infra / "home/dispatch").read_text().splitlines()
         self.assertEqual(argv[-2:], ["bash", str(self.root / "Agensh/scripts/launch_single_node.sh")])
         self.assertIn(f"RUN_ID={dest.name}", argv)
+        self.assertIn(f"TRAJ_ROOT={trajectory_root}", argv)
         self.assertIn(f"AGENT_CONFIG={self.root / 'Agensh' / DEFAULT_TEAM}", argv)
         self.assertIn(f"ENV_DIR={dest}/profiles", argv)
         self.assertIn("HOURS=1.5", argv)

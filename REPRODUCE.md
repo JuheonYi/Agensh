@@ -51,7 +51,7 @@ Task preparation, launch, archiving and evaluation use this repository's scripts
 | `$STORAGE/.infra/config/` | Machine-specific Docker, systemd, networking and model-route settings |
 | `$STORAGE/.infra/launches/<run-id>/` | Private generated task profiles, Compose, team snapshots and nonsecret launch summary |
 | `$STORAGE/datasets/<task-id>/` | Local test blobs and licenses for all five prepared tasks |
-| `$STORAGE/runs/` | Only the original scripts' `output/` and `trajectories/` |
+| `$STORAGE/runs/` | `output/` for submissions and scoring, `trajectories/` by default for archives |
 | `analysis/` | Post-run extraction, checkpoint evaluation, plots and replay code; see [analysis guide](../analysis/README.md) |
 | `analysis/reports/` | Derived analysis metrics, graphs and standalone replay HTML |
 | `$STORAGE/.infra/` | Private Docker/containerd storage, sockets, HOME directories, live `state/`, caches, `venvs/programbench/` and tools |
@@ -78,6 +78,16 @@ working directory; directories are not searched. For an older preset, replace
 Moving an unchanged definition does not change its resolved workers or hash.
 The task trajectory still archives `team_config.json` with the parsed input
 under `input` and the expanded worker assignments under `workers`.
+
+Optionally pass `--trajectory-dir PATH` to either command. Unlike `--team-config`,
+a relative destination is under `$STORAGE/runs/`: for example,
+`--trajectory-dir trajectories/budget-matched` saves to
+`$STORAGE/runs/trajectories/budget-matched/<task>.single-node.<run-id>/`.
+An absolute path selects a directory directly (it must be accessible to the
+launcher and private engine). If omitted, the usual `TRAJ_ROOT` is unchanged.
+The config location does not select the destination. Run IDs, `runs/output/`,
+datasets and existing archives are unchanged. `--prepare-only` records the
+planned destination but does not create the trajectory.
 
 The selected disk must already contain its datasets and `.infra/` machine setup.
 A real launch verifies that the private daemon belongs to that disk. Changing
@@ -143,7 +153,8 @@ never observed by the sampler cannot be certified. Reconnects may create multipl
 Coverage is checked **after** ordinary evaluation; it does not change benchmark scores.
 An incomplete requested measurement
 is reported as a launch failure after preservation. `web-ui --data-root "$R"`
-lists the workers' separate DBs under `R=$STORAGE/runs/trajectories/<task>.single-node.<run-id>/profiler`.
+lists the workers' separate DBs under `R=<task-trajectory>/profiler`; its path is
+also recorded in the launch manifest's `profiler` field.
 Treat that shared experimental store as private; it is not an isolation boundary
 against hostile same-UID worker code.
 

@@ -25,6 +25,8 @@ def cli():
     p = argparse.ArgumentParser(prog="launch_single_node.sh", description=__doc__, allow_abbrev=False)
     p.add_argument("--storage-root", required=True, type=Path,
                    help="Provisioned storage directory containing datasets/, runs/ and .infra/ (not the code checkout)")
+    p.add_argument("--trajectory-dir", type=Path, metavar="PATH",
+                   help="Trajectory destination, absolute or relative to STORAGE_ROOT/runs/ (default: trajectories)")
     p.add_argument("--helper-dir", type=Path, help="Trusted directory containing workspace-env and in-env (default: STORAGE/.infra/bin)")
     p.add_argument("--team-config", required=True, action="append", type=Path, metavar="PATH",
                    help="One team JSON file (relative to the caller's directory or absolute)")
@@ -44,6 +46,19 @@ def cli():
     if len(set(a.task)) != len(a.task) or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", t) for t in a.task):
         p.error("invalid or duplicate task ID")
     return a
+
+
+def trajectory_destination(path, storage, default):
+    if path is None:
+        return Path(default)
+    path = path.expanduser()
+    runs = (storage / "runs").resolve()
+    destination = (runs / path).resolve()
+    if not path.is_absolute() and not destination.is_relative_to(runs):
+        raise ValueError("relative --trajectory-dir must stay under STORAGE_ROOT/runs/; use an absolute path otherwise")
+    if destination.exists() and not destination.is_dir():
+        raise ValueError(f"--trajectory-dir is not a directory: {destination}")
+    return destination
 
 
 @contextmanager
@@ -311,6 +326,7 @@ def main():
         if missing:
             raise ValueError(f"missing test blobs under {blobs}: {', '.join(missing)}")
     env = machine_env(infra, helpers, worker_runtimes.route_requirements(resolved))
+    trajectory_root = trajectory_destination(args.trajectory_dir, storage, env["TRAJ_ROOT"])
     rid = team_config.run_id(resolved)
     root = infra / "launches"
     root.mkdir(exist_ok=True)
@@ -320,6 +336,7 @@ def main():
     with network_slot(root) as (base_port, octet):
         options = {
             "AGENT_CONFIG": str(team), "RUN_ID": rid, "HOURS": str(args.minutes / 60),
+            "TRAJ_ROOT": str(trajectory_root),
             "TASKS": " ".join(args.task), "PROFILE_SUFFIX": "r-" + hashlib.sha256(rid.encode()).hexdigest()[:16],
             "PORT_BASE": str(base_port), "SUBNET_OCTET": str(octet),
             "ENV_DIR": str(launch / "profiles"), "PBENCH_COMPOSE_DIR": str(launch / "generated"),
@@ -336,7 +353,7 @@ def main():
         for task in args.task:
             render_env = prepare
             if profiler_program is not None:
-                store = Path(env['TRAJ_ROOT']) / f'{task}.single-node.{rid}' / 'profiler'
+                store = trajectory_root / f'{task}.single-node.{rid}' / 'profiler'
                 stores[task] = str(store)
                 spec, worker_scopes = prepare_worker_paths(launch, task, options['PROFILE_SUFFIX'],
                                                          resolved['workers'], store, profiler_program, SOURCE)
@@ -352,10 +369,11 @@ def main():
             images.update(ims)
         codex_images = {c['image']: {k:c[k] for k in ('image_id','cli','acp')}
                         for kinds in runtimes.values() if (c := kinds.get('codex'))}
+        provenance = {"run_id": rid, "tasks": args.task, "minutes": args.minutes, "storage_root": str(storage)}
         (launch / "launch.json").write_text(json.dumps({
+            **provenance, "team": team_label,
+            **({"trajectory_dir": str(trajectory_root)} if args.trajectory_dir is not None else {}),
             **({"codex_images": codex_images} if codex_images else {}),
-            "run_id": rid, "team": team_label, "tasks": args.task, "minutes": args.minutes,
-            "storage_root": str(storage),
             **({"profiler": stores} if args.profile else {}),
             "profile_suffix": options["PROFILE_SUFFIX"], "ports": sorted(ports),
             "networks": sorted(map(str, networks)), "prepare_only": args.prepare_only,
@@ -365,16 +383,21 @@ def main():
             return 0
         env.pop("LLM_UPSTREAM_TOKEN", None)
         check_live(ports, networks, images, env, helpers)
-        for store in stores.values():
-            Path(store).mkdir(mode=0o700, parents=True, exist_ok=False)
         for task, records in runtimes.items():
             # Keep the original receipt format for existing Copilot-only consumers.
             runtime = records['copilot'] if len(records) == 1 else {
                 'version': 2, 'runtimes': records, 'actions_runner': 'copilot',
                 'workers': {w['agent']: worker_runtimes.selection(w)[0] for w in resolved['workers']},
             }
-            trajectory = Path(env['TRAJ_ROOT']) / f'{task}.single-node.{rid}'
-            trajectory.mkdir(parents=True, exist_ok=True)
+            trajectory = trajectory_root / f'{task}.single-node.{rid}'
+            trajectory.mkdir(mode=0o700, parents=True, exist_ok=False)
+            if task in stores:
+                Path(stores[task]).mkdir(mode=0o700)
+            if args.trajectory_dir is not None:
+                # Offline analysis cannot infer the budget or storage disk from an arbitrary path.
+                with (trajectory / "launch.json").open("x") as f:
+                    json.dump(provenance, f, indent=2)
+                    f.write("\n")
             with (trajectory / "worker-runtime.json").open("x") as f:
                 json.dump(runtime, f, indent=2)
                 f.write("\n")
