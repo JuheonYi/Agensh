@@ -10,6 +10,7 @@ class Runtime:
     executables: tuple
     activity_dir: str
     routes: tuple
+    profiler_provider: str
     fixed_title: bool = False
     image_files: tuple = ()
 
@@ -24,6 +25,7 @@ RUNTIMES = {
         ("/usr/local/bin/copilot-wrapped",),
         ".copilot/session-state",
         ("legacy",),
+        profiler_provider="copilot-cli",
     ),
     "codex": Runtime(
         "-codex",
@@ -31,6 +33,7 @@ RUNTIMES = {
         ("/opt/codex/node_modules/.bin/codex", "/opt/codex/node_modules/.bin/codex-acp"),
         ".codex/sessions",
         ("ghc", "openai"),
+        profiler_provider="codex",
         fixed_title=True,
         image_files=(
             ("/opt/codex/configure.py", "agent/runtimes/codex/configure.py"),

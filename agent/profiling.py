@@ -29,7 +29,19 @@ def prepare(uid, gid):
     subprocess.run(
         ["python3", "-B", __file__], user=uid, group=gid, extra_groups=(), check=True
     )
-    return ["--plugin-dir", PROGRAM + "/plugin"]
+    kind = os.environ.get("AGENT_KIND", "copilot")
+    if kind == "copilot":
+        return ["--plugin-dir", PROGRAM + "/plugin"]
+    if kind == "codex":
+        # Register native hooks in this worker's CODEX_HOME, not in the host or
+        # the profiler's control HOME. The profiler owns registration and OTLP.
+        subprocess.run(
+            [PROGRAM + "/agent-profiler", "_prepare-codex-worker", str(HOME / ".agent-profiler")],
+            user=uid, group=gid, extra_groups=(), check=True,
+            env=dict(os.environ, PATH="/opt/codex/node_modules/.bin:/opt/agentrt/bin:/usr/bin:/bin"),
+        )
+        return []
+    raise ValueError(f"unsupported profiling runtime: {kind}")
 
 
 class Observation:

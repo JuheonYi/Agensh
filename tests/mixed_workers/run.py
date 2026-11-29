@@ -1,5 +1,6 @@
 """Opt-in 1+1 pinned-image test. No real model credentials, no pulls or builds."""
 
+from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -15,15 +16,20 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import prepare_launch
 import team_config
+import worker_profiling
 
 
-def main(storage, copilot_ref, codex_ref):
+def main(storage, copilot_ref, codex_ref, bundle=None):
     task = "jgm__pandoc.5caad90"
     model = "gpt-6.1-sol"
     helpers = ROOT / "docker/worktree-helpers"
     stamp = uuid4().hex[:16]
     project = "pincheck-" + stamp
-    tmp = Path(tempfile.mkdtemp(prefix=project + ".", dir=ROOT / ".runtime-check"))
+    check_root = storage / ".infra/tmp" if bundle else ROOT / ".runtime-check"
+    check_root.mkdir(exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=project + ".", dir=check_root))
+    lifetime = ExitStack()
+    states = [f"{project}_state{i}" for i in (1, 2)]
     env = dict(
         PATH=os.environ["PATH"],
         HOME=str(tmp),
@@ -75,6 +81,17 @@ def main(storage, copilot_ref, codex_ref):
             LLM_UPSTREAM_TOKEN="fixture-only",
             PBENCH_AGENT_BASE_URL="http://egress-proxy:4180/v1",
         )
+        if bundle:
+            bundle = Path(bundle).resolve(strict=True)
+            store = tmp / "profiler"
+            store.mkdir()
+            spec, scopes = worker_profiling.prepare_worker_paths(tmp, task, project, expected["workers"], store, bundle, ROOT)
+            for i, scope in enumerate(scopes):
+                scope["project"] = project  # This smoke runs its own isolated Compose project.
+                state = tmp / "data-root/agents" / expected["workers"][i]["agent"]
+                state.mkdir(parents=True)
+                states[i] = str(state)
+            options["AGENSH_PROFILE_SPEC"] = json.dumps(spec)
         env.update(options)
         shutil.copyfile(ROOT / "docker/docker-compose.pbench.yml", gen / "pbench-overlay.yml")
         (gen / "machine-overlay.yml").write_text("services: {}\n")
@@ -155,9 +172,10 @@ def main(storage, copilot_ref, codex_ref):
             name = "agent-worker" + str(i)
             service = actual[name]
             socket = "sock" + str(i)
-            state = "state" + str(i)
-            for v in (socket, state):
-                volumes[v] = {}
+            state = states[i-1] if bundle else "state" + str(i)
+            volumes[socket] = {}
+            if not bundle:
+                volumes[state] = {}
             # Keep the rendered image references and worker settings, but replace private
             # tokens, external collaborators and bind mounts with disposable test fixtures.
             services[name] = {
@@ -179,6 +197,13 @@ def main(storage, copilot_ref, codex_ref):
                     f"{ROOT}/agent/archive.py:/opt/omcgitea/archive.py:ro",
                 ],
             }
+            if bundle:
+                targets = {"/opt/agensh-profiler", "/opt/omcgitea/profiling.py", "/run/profiler-io", "/profiler", "/opt/profiler-home"}
+                mounts = [v for v in service["volumes"] if v["target"] in targets]
+                assert {m["target"] for m in mounts} == targets
+                services[name]["volumes"].extend(mounts)
+        if bundle:
+            manager = lifetime.enter_context(worker_profiling.observers(bundle, scopes, tmp, env))
         config.write_text(
             json.dumps(
                 {"services": services, "volumes": volumes, "networks": {"default": {"internal": True}}}
@@ -196,6 +221,7 @@ def main(storage, copilot_ref, codex_ref):
         def drive(i):
             kind = ("copilot", "codex")[i - 1]
             name = "agent-worker" + str(i)
+            title = actual["mini-router-worker" + str(i)]["environment"].get("ACP_SESSION_TITLE")
             summary = json.loads(
                 docker(
                     "run",
@@ -210,11 +236,13 @@ def main(storage, copilot_ref, codex_ref):
                     f"{project}_sock{i}:/sock:ro",
                     "-v",
                     f"{HERE}/channel.mjs:/app/smoke.mjs:ro",
+                    *(["-e", f"ACP_SESSION_TITLE={title}"] if title else []),
                     "--entrypoint",
                     "node",
                     router,
                     "/app/smoke.mjs",
                     kind,
+                    *(["profile"] if bundle else []),
                     timeout=120,
                 )
             )
@@ -236,9 +264,9 @@ def main(storage, copilot_ref, codex_ref):
             "--network",
             "none",
             "-v",
-            f"{project}_state1:/state/agents/one:ro",
+            f"{states[0]}:/state/agents/one:ro",
             "-v",
-            f"{project}_state2:/state/agents/two:ro",
+            f"{states[1]}:/state/agents/two:ro",
             "-v",
             f"{ROOT}/agent/archive.py:/check.py:ro",
             "python:3.13-slim",
@@ -248,6 +276,12 @@ def main(storage, copilot_ref, codex_ref):
             "import sys, pathlib;sys.path.insert(0,'/');import check; p=pathlib.Path('/state'); "
             "assert len(list(p.glob('agents/*/shutdown/*/manifest.json')))==2; assert not check.check(p);print('2/2 verified')",
         )
+        if bundle:
+            lifetime.close()
+            # Only disposable directories created above. No host install or production store.
+            subprocess.run(["sudo", "-n", "chown", "-hR", f"{os.getuid()}:{os.getgid()}", store, *states], check=True)
+            from profile_check import verify
+            verify(tmp, task, bundle, manager.returncode, reports)
         report = dict(
             project=project,
             pins=records,
@@ -266,6 +300,7 @@ def main(storage, copilot_ref, codex_ref):
         print("diagnostics:", tmp, file=sys.stderr)
         raise
     finally:
+        lifetime.close()
         for i in (1, 2):
             subprocess.run(
                 ["docker", "rm", "-f", project + "-client" + str(i)], env=env, capture_output=True
@@ -277,6 +312,6 @@ def main(storage, copilot_ref, codex_ref):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        sys.exit("usage: run.py PROVISIONED_STORAGE_ROOT COPILOT_TEST_IMAGE CODEX_TEST_IMAGE")
+    if len(sys.argv) not in (4, 5):
+        sys.exit("usage: run.py PROVISIONED_STORAGE_ROOT COPILOT_TEST_IMAGE CODEX_TEST_IMAGE [CANDIDATE_BUNDLE]")
     main(Path(sys.argv[1]).resolve(strict=True), *sys.argv[2:])

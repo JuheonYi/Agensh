@@ -5,10 +5,14 @@ let id = null;
 const kind = process.argv[2];
 const opts = {socketPath:'/sock/agent.sock', cwd:'/work', stuckMs:30000,
   sessionStore:{get:async()=>id,set:async value=>{id=value;}},
-  ...(kind==='codex' ? {sessionTitle:'offline-pin-check'} : {}), onLog:()=>{}};
+  ...(process.env.ACP_SESSION_TITLE ? {sessionTitle:process.env.ACP_SESSION_TITLE} : {}), onLog:()=>{}};
 async function turn(text) {
   const channel = new ACPSocketChannel(opts);
-  try { assert.equal((await channel.promptText(text)).stopReason,'end_turn'); }
+  try {
+    assert.equal((await channel.promptText(text)).stopReason,'end_turn');
+    // Keep the worker alive across several sampling intervals after a completed turn.
+    if (process.argv[3] === 'profile') await new Promise(resolve => setTimeout(resolve, 8000));
+  }
   finally { await channel.close(); }
 }
 await turn('PIN_CHECK_FIRST: call board_write, then finish.');

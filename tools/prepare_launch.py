@@ -260,6 +260,26 @@ def check_live(ports, networks, images, env, helpers):
         raise ValueError("network slot has occupied ports in the private namespace; retry")
 
 
+def profiled_exit_code(experiment_rc, reports):
+    """Only the launcher decides exit policy; durable receipts remain independent."""
+    if experiment_rc:
+        print(f"Experiment exited {experiment_rc}.", file=sys.stderr)
+    for task, r in reports.items():
+        if r['complete']:
+            continue
+        if not r['recording_complete']:
+            status = 'recording incomplete'
+        elif not r['recording_verified']:
+            status = 'recording verification failed'
+        elif r['observer_exit_code']:
+            status = f"recordings verified; observer exited {r['observer_exit_code']}"
+        else:
+            status = 'recordings verified; partial measurement coverage'
+        print(f"Post-run profiling [{task}]: {status}; experiment exit {experiment_rc}. "
+              "See profiling-status.json.", file=sys.stderr)
+    return experiment_rc or int(any(not r['complete'] for r in reports.values()))
+
+
 def main():
     args = cli()
     os.umask(0o077)
@@ -360,14 +380,21 @@ def main():
                 f.write("\n")
         command = [str(helpers/'in-env'), 'env', *[f'{k}={v}' for k,v in options.items()],
                    'bash', str(SOURCE / 'scripts/launch_single_node.sh')]
-        if not args.profile:
-            return subprocess.call(command, env=env, cwd=SOURCE)
-        from worker_profiling import observers, report_measurements
-        with observers(profiler_program, scopes, launch, env) as manager:
-            rc = subprocess.call(command, env=env, cwd=SOURCE)
-        report_measurements(stores, expected, rc, manager.returncode,
-                            profiler_program / "worker/agent-profiler")
-        return rc
+        try:
+            if not args.profile:
+                return subprocess.call(command, env=env, cwd=SOURCE)
+            from worker_profiling import observers, report_measurements
+            with observers(profiler_program, scopes, launch, env) as manager:
+                rc = subprocess.call(command, env=env, cwd=SOURCE)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            sys.exit(f"Experiment/observer execution failed: {exc}")
+        try:
+            reports = report_measurements(stores, expected, rc, manager.returncode,
+                                          profiler_program / "worker/agent-profiler")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"Post-run profiling verification failed: {exc}; experiment exit {rc}", file=sys.stderr)
+            return rc or 1
+        return profiled_exit_code(rc, reports)
 
 
 if __name__ == "__main__":

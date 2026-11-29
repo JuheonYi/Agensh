@@ -213,11 +213,39 @@ exec env HOME="$infra/home" DATA_ROOT="$infra/state" TRAJ_ROOT="${infra%/*}/runs
         self.assertIn("egress-proxy", services)
         self.assertNotIn("openai-egress", services)
 
-    def test_mixed_profile_rejected_before_launch_files_or_model_access(self):
-        res = self.invoke('--profile', '--prepare-only', team_config=MIXED_TEAM, token=False)
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn('Copilot-only', res.stderr)
-        self.assertFalse((self.infra / 'launches').exists())
+    def bundle(self, version, copilot=True):
+        import hashlib
+        root = self.infra / 'tools/worker-profiler'
+        files = ['worker/agent-profiler', 'host/worker-observer', 'host/observer_manager.py']
+        if copilot:
+            files.extend(('worker/plugin/hooks.json', 'worker/plugin/.github/plugin/plugin.json'))
+        for name in files:
+            (root/name).parent.mkdir(parents=True, exist_ok=True)
+            (root/name).write_bytes(b'fixture')
+        (root/'manifest.json').write_text(json.dumps({
+            'version': version, 'files': dict.fromkeys(files, hashlib.sha256(b'fixture').hexdigest())}))
+
+    def test_profile_requires_capabilities_for_selected_workers_only(self):
+        for version in (2, 3):
+            self.bundle(version)
+            res = self.invoke('--profile', '--prepare-only', team_config=MIXED_TEAM, token=False)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('build the current v4 bundle', res.stderr)
+            self.assertFalse((self.infra / 'launches').exists())
+        team = self.root / 'agents.json'
+        groups = [{'model': 'gpt-5.4', 'runtime': 'codex', 'route': 'ghc'}]
+        for mixed in (False, True):
+            if mixed:
+                groups.append({'model':'gpt-5.4'})
+            self.bundle(4, copilot=mixed)
+            team.write_text(json.dumps({'agents':groups}))
+            res = self.invoke('--profile', '--prepare-only', team_config=team)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            launch = Path(res.stdout.splitlines()[0].removeprefix('Launch: '))
+            compose = next(launch.glob('generated/_gen-prod.*.yml')).read_text()
+            self.assertEqual(compose.count('AGENSH_PROFILE_NAME:'), len(groups))
+            [store] = json.loads((launch/'launch.json').read_text())['profiler'].values()
+            self.assertEqual(compose.count(f'{store}:/profiler'), len(groups))
 
     def test_explicit_helpers_do_not_fall_back_to_machine_bin(self):
         alt = self.root / "other-helpers"
@@ -314,12 +342,7 @@ exec env HOME="$infra/home" DATA_ROOT="$infra/state" TRAJ_ROOT="${infra%/*}/runs
         self.assertNotIn("AGENSH_PROFILE_NAME", next(off.glob("generated/_gen-prod.*")).read_text())
         self.assertNotIn("profiler", json.loads((off / "launch.json").read_text()))
         self.assertNotEqual(self.invoke("--profile", "--prepare-only").returncode, 0)
-        import hashlib
-        bundle=self.infra/'tools/worker-profiler'; files={}
-        for name in ('worker/agent-profiler','host/worker-observer','host/observer_manager.py','worker/plugin/hooks.json'):
-            f=bundle/name;f.parent.mkdir(parents=True,exist_ok=True);f.write_bytes(b'fixture')
-            files[name]=hashlib.sha256(f.read_bytes()).hexdigest()
-        (bundle/'manifest.json').write_text(json.dumps({'version':2,'files':files}))
+        self.bundle(4)
         result = self.invoke("--profile", "--prepare-only")
         self.assertEqual(result.returncode, 0, result.stderr)
         on = Path(result.stdout.splitlines()[0].removeprefix("Launch: "))

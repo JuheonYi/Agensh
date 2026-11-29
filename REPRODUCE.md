@@ -121,12 +121,12 @@ only the individual binary read-only. Existing archives are never rewritten.
 
 **Optional per-worker recording:** add `--profile` to the same launcher command.
 Provision the profiler-owned Linux worker bundle at `$STORAGE/.infra/tools/worker-profiler/`
-(see `tools/worker_bundle/README.md` in the agent-profiler checkout). Its v2 manifest
+(see `tools/worker_bundle/README.md` in the agent-profiler checkout). Its versioned manifest
 and SHA-256s, not its CLI help text, define the deployment contract. `--profile
 --prepare-only` validates the assets and Compose without starting observers or agents.
-Without `--profile` no profiler, helper or observer manager is required. `--profile` supports Copilot, Codex, and mixed teams. Codex requires a v3 worker-profiler bundle; existing v2 bundles still support Copilot-only teams.
+Without `--profile` no profiler, helper or observer manager is required. `--profile` supports Copilot, Codex, and mixed teams. All profiled teams require the current v4 worker-profiler bundle.
 
-The bridge still starts the original Copilot process and forwards ACP. It supplies
+The bridge still starts the selected worker process and forwards ACP. It supplies
 only the PID, per-worker name and common data store to `attach`. `ready` is not a
 recording: the first successful prompt must be followed by verified `bound` status.
 Setup/hook errors, early observer exit and finalization timeout mark **observation**

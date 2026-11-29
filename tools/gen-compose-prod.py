@@ -461,8 +461,8 @@ def team_overrides(worker):
 
 def build():
     # Bootstrap identities, board membership and service names use the same worker list.
-    if os.environ.get("AGENSH_PROFILE_SPEC") and (not TEAM or any(selection(w)[0] != "copilot" for w in TEAM['workers'])):
-        raise ValueError("worker profiling requires a Copilot-only team")
+    if os.environ.get("AGENSH_PROFILE_SPEC") and not TEAM:
+        raise ValueError("worker profiling requires an explicit team")
     agents_csv = ",".join(f"${{ORG_NAME}}-{s}" for s in ALL_AGENTS)
     out = []
     routes = route_requirements(TEAM)

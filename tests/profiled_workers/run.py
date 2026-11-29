@@ -57,7 +57,7 @@ from worker_profiling import stage
 image = (sys.argv[2] if len(sys.argv) == 4 else "omcgitea-agent-pandoc:" +
          json.loads((st / ".infra/config/launch.json").read_text())["AGENT_IMAGE_TAG"])
 image = subprocess.check_output(docker + ["image", "inspect", "--format", "{{.Id}}", image], text=True).strip()
-bundle = Path(sys.argv[3]).resolve(strict=True) if len(sys.argv) == 4 else stage(st / ".infra")
+bundle = Path(sys.argv[3]).resolve(strict=True) if len(sys.argv) == 4 else stage(st / ".infra", {"copilot-cli"})
 project = "scope-" + tmp.name.split(".")[-1].lower()
 specs = []
 ps = {}

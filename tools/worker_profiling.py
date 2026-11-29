@@ -1,4 +1,4 @@
-"""Optional launch-time Copilot integration; no model, router or scoring changes."""
+"""Optional launch-time worker profiling; no model, router or scoring changes."""
 
 from collections import Counter
 import contextlib
@@ -16,7 +16,7 @@ import tempfile
 PROGRAM = "/opt/agensh-profiler"
 
 
-def stage(infra):
+def stage(infra, providers):
     """Consume only the profiler-owned, versioned bundle; never generate native hooks."""
     source = infra / "tools/worker-profiler"
     try:
@@ -32,13 +32,15 @@ def stage(infra):
         "host/worker-observer",
         "host/observer_manager.py",
     }
-    if (
-        manifest.get("version") != 2
-        or not isinstance(files, dict)
-        or not required.issubset(files)
-        or not any(k.startswith("worker/plugin/") for k in files)
-    ):
-        raise ValueError("incompatible worker profiler bundle")
+    if manifest.get("version") != 4:
+        raise ValueError("incompatible worker profiler bundle; build the current v4 bundle")
+    if not isinstance(files, dict) or not required.issubset(files):
+        raise ValueError("incomplete worker profiler bundle")
+    supported = {"codex"}
+    if {"worker/plugin/hooks.json", "worker/plugin/.github/plugin/plugin.json"}.issubset(files):
+        supported.add("copilot-cli")
+    if missing := providers - supported:
+        raise ValueError("worker profiler bundle does not support: " + ", ".join(sorted(missing)))
     cache = infra / "cache/worker-profiler"
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     key = hashlib.sha256(raw).hexdigest()
@@ -143,7 +145,7 @@ def verify_segment(binary, store, ref):
     return report
 
 
-def _read_boot(boot, worker, store, binary, claims):
+def _read_boot(boot, worker, provider, store, binary, claims):
     try:
         record = json.loads(boot.with_name("profiler.json").read_text())
         if not isinstance(record, dict) or record.get("status") not in ("complete", "incomplete", "pending"):
@@ -159,6 +161,8 @@ def _read_boot(boot, worker, store, binary, claims):
             if (not isinstance(ref, dict) or set(ref) != {"provider", "session", "segment"}
                     or not all(isinstance(value, str) and value for value in ref.values())):
                 raise ValueError("malformed recording reference")
+            if ref["provider"] != provider:
+                raise ValueError(f"expected {provider} recording, got {ref['provider']}")
             session = (ref["provider"], ref["session"])
             claims.setdefault(session, []).append((worker, ref["segment"], check))
             check.update(verify_segment(binary, store, ref))
@@ -183,14 +187,14 @@ def _check_ownership(claims):
 
 
 def report_measurements(stores, expected, experiment_rc, manager_rc, binary):
-    incomplete = []
+    reports = {}
     for task, store in stores.items():
         trajectory = Path(store).parent
         claims = {}
         results = {}
-        for worker in expected:
+        for worker, provider in expected.items():
             directory = trajectory / "data-root/agents" / worker / "shutdown"
-            results[worker] = [_read_boot(boot, worker, store, binary, claims)
+            results[worker] = [_read_boot(boot, worker, provider, store, binary, claims)
                                for boot in sorted(directory.glob("*/manifest.json"))]
         _check_ownership(claims)
         recording_complete = all(rows and all(r["status"] == "complete" for r in rows)
@@ -198,32 +202,18 @@ def report_measurements(stores, expected, experiment_rc, manager_rc, binary):
         recording_verified = recording_complete and all(
             not r.get("coverage_error") and all("error" not in check for check in r["coverage"])
             for rows in results.values() for r in rows)
-        missing = [w for w, rows in results.items() if not rows or any(
-            r["status"] != "complete" or r.get("coverage_error") or
-            not all(check["complete"] for check in r["coverage"]) for r in rows)]
-        incomplete.extend(f"{task}/{w}" for w in missing)
+        full_coverage = recording_verified and all(
+            check["complete"] for boots in results.values() for boot in boots for check in boot["coverage"])
+        reports[task] = {
+            "experiment_exit_code": experiment_rc, "observer_exit_code": manager_rc,
+            "workers": results, "recording_complete": recording_complete,
+            "recording_verified": recording_verified, "complete": manager_rc == 0 and full_coverage,
+        }
         report = trajectory / "profiling-status.json"
         tmp = report.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps(
-                {
-                    "experiment_exit_code": experiment_rc,
-                    "observer_exit_code": manager_rc,
-                    "workers": results,
-                    "recording_complete": recording_complete,
-                    "recording_verified": recording_verified,
-                    "complete": manager_rc == 0 and not missing,
-                },
-                indent=2,
-            )
-            + "\n"
-        )
+        tmp.write_text(json.dumps(reports[task], indent=2) + "\n")
         tmp.replace(report)
-    if incomplete or manager_rc:
-        raise ValueError(
-            "incomplete profiling (see profiling-status.json); experiment archives retained: "
-            + ", ".join(incomplete)
-        )
+    return reports
 
 
 def prepare_worker_paths(launch, task, suffix, workers, store, program, source):
