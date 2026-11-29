@@ -11,10 +11,11 @@ The defaults are 8 workers, 6 hours per task, `gpt-5.6-sol`, high reasoning
 effort, the Responses API and a 272,000-token prompt window. The launch scripts
 check the recorded model settings before starting.
 
-For heterogeneous teams, set `AGENT_CONFIG` to the separate count/model/endpoint
-JSON described in [Mixed-model teams](tools/README.md#mixed-model-teams).
-It replaces the team size, freezes worker assignments and validates each model
-route before launch; without it the homogeneous settings above are unchanged.
+For a configured team, pass `--team-config PATH` with the JSON described in
+[Mixed-model teams](tools/README.md#mixed-model-teams). The launcher passes the
+resolved path as `AGENT_CONFIG` to the existing low-level scripts. The definition
+sets the team size and worker assignments; the low-level homogeneous defaults
+are unchanged.
 
 ## Repository layout
 
@@ -46,7 +47,7 @@ Task preparation, launch, archiving and evaluation use this repository's scripts
 | Directory | Contents |
 |---|---|
 | `Agensh/`, `ProgramBench/` | Source checkouts under `~/agensh` |
-| `Agensh/config/teams/` | Reusable team definitions (one `config.json` per team) |
+| `Agensh/config/teams/` | Reusable team JSON files; related definitions can share a directory |
 | `$STORAGE/.infra/config/` | Machine-specific Docker, systemd, networking and model-route settings |
 | `$STORAGE/.infra/launches/<run-id>/` | Private generated task profiles, Compose, team snapshots and nonsecret launch summary |
 | `$STORAGE/datasets/<task-id>/` | Local test blobs and licenses for all five prepared tasks |
@@ -65,10 +66,18 @@ not rewritten.
 ```bash
 cd ~/agensh/Agensh
 STORAGE=/data2/juheon/Agensh
-./scripts/launch_single_node.sh --storage-root "$STORAGE" --team sol1-luna15 --task jgm__pandoc.5caad90 --minutes 90 --prepare-only
+TEAM_CONFIG=config/teams/budget-matched/sol-16-copilot.json
+./scripts/launch_single_node.sh --storage-root "$STORAGE" --team-config "$TEAM_CONFIG" --task jgm__pandoc.5caad90 --minutes 90 --prepare-only
 # Start a fresh launch using the same inputs:
-./scripts/launch_single_node.sh --storage-root "$STORAGE" --team sol1-luna15 --task jgm__pandoc.5caad90 --minutes 90
+./scripts/launch_single_node.sh --storage-root "$STORAGE" --team-config "$TEAM_CONFIG" --task jgm__pandoc.5caad90 --minutes 90
 ```
+
+Pass exactly one JSON file per launch. Relative paths start at the caller's
+working directory; directories are not searched. For an older preset, replace
+`--team sol1-luna15` with `--team-config config/teams/sol1-luna15/config.json`.
+Moving an unchanged definition does not change its resolved workers or hash.
+The task trajectory still archives `team_config.json` with the parsed input
+under `input` and the expanded worker assignments under `workers`.
 
 The selected disk must already contain its datasets and `.infra/` machine setup.
 A real launch verifies that the private daemon belongs to that disk. Changing
@@ -115,7 +124,7 @@ Provision the profiler-owned Linux worker bundle at `$STORAGE/.infra/tools/worke
 (see `tools/worker_bundle/README.md` in the agent-profiler checkout). Its v2 manifest
 and SHA-256s, not its CLI help text, define the deployment contract. `--profile
 --prepare-only` validates the assets and Compose without starting observers or agents.
-Without `--profile` no profiler, helper or observer manager is required. `--profile` is supported only when all workers use Copilot.
+Without `--profile` no profiler, helper or observer manager is required. `--profile` supports Copilot, Codex, and mixed teams. Codex requires a v3 worker-profiler bundle; existing v2 bundles still support Copilot-only teams.
 
 The bridge still starts the original Copilot process and forwards ACP. It supplies
 only the PID, per-worker name and common data store to `attach`. `ready` is not a

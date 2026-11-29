@@ -42,9 +42,10 @@ used for comparisons. Record the evaluator revision alongside that result.
 
 ## Mixed-model teams
 
-On this installation, put the reusable definition in
-`Agensh/config/teams/<name>/config.json`. From the Agensh checkout, use
-`./scripts/launch_single_node.sh --storage-root <disk> --team <name> --task <instance-id> --minutes <N>`. Add `--prepare-only` for offline
+Pass a single reusable JSON file to the launcher. For example, the
+`config/teams/budget-matched/` directory holds separate Copilot and Codex
+definitions for each team composition. From the Agensh checkout, use
+`./scripts/launch_single_node.sh --storage-root <disk> --team-config config/teams/budget-matched/sol-16-copilot.json --task <instance-id> --minutes <N>`. Add `--prepare-only` for offline
 generation/validation. The following low-level interface remains available.
 
 The optional `AGENT_CONFIG` points to a JSON file with only an `agents` array:

@@ -1,0 +1,20 @@
+{
+  "agents": [
+    {"model": "gpt-5.6-sol", "runtime": "codex", "route": "ghc"},
+    {"model": "gpt-5.6-luna", "runtime": "codex", "route": "ghc"},
+    {"model": "gpt-6-astra", "runtime": "codex", "route": "ghc"},
+    {"model": "gpt-5.6-sol", "runtime": "codex", "route": "ghc"},
+    {"model": "gpt-5.6-luna", "runtime": "codex", "route": "ghc"},
+    {"model": "gpt-5.6-sol", "runtime": "codex", "route": "ghc"},
+    {"model": "gpt-6-astra", "runtime": "codex", "route": "ghc"},
+    {"model": "gpt-5.6-luna", "runtime": "codex", "route": "ghc"},
+    {"model": "gpt-5.6-sol", "runtime": "codex", "route": "ghc"},
+    {"model": "gpt-5.6-luna", "runtime": "codex", "route": "ghc"},
+    {"model": "gpt-6-astra", "runtime": "codex", "route": "ghc"},
+    {"model": "gpt-5.6-sol", "runtime": "codex", "route": "ghc"},
+    {"model": "gpt-5.6-luna", "runtime": "codex", "route": "ghc"},
+    {"model": "gpt-5.6-sol", "runtime": "codex", "route": "ghc"},
+    {"model": "gpt-6-astra", "runtime": "codex", "route": "ghc"},
+    {"model": "gpt-5.6-luna", "runtime": "codex", "route": "ghc"}
+  ]
+}

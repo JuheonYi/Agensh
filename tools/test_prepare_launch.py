@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1]
 TASK = "jgm__pandoc.5caad90"
+DEFAULT_TEAM = "config/teams/sol1-luna15/config.json"
+MIXED_TEAM = "config/teams/mixed-runtimes/config.json"
 
 
 class LaunchTest(unittest.TestCase):
@@ -71,14 +73,15 @@ exec env HOME="$infra/home" DATA_ROOT="$infra/state" TRAJ_ROOT="${infra%/*}/runs
         self.wrapper.write_text("#!/bin/sh\nexit 90\n")
         self.wrapper.chmod(0o700)
 
-    def invoke(self, *args, token=True, extra_env=None):
+    def invoke(self, *args, team_config=DEFAULT_TEAM, token=True, extra_env=None, cwd=None):
         env = {"PATH": os.environ["PATH"]}
         if token:
             env["LLM_UPSTREAM_TOKEN"] = "local-fixture-test-token"
         env.update(extra_env or {})
-        return subprocess.run([str(self.root / "Agensh/scripts/launch_single_node.sh"), "--team", "sol1-luna15", "--task", TASK,
+        team_args = [] if team_config is None else ["--team-config", str(team_config)]
+        return subprocess.run([str(self.root / "Agensh/scripts/launch_single_node.sh"), *team_args, "--task", TASK,
                                "--minutes", "90", "--storage-root", str(self.storage), *args],
-                              env=env, text=True, capture_output=True)
+                              cwd=cwd or self.root / "Agensh", env=env, text=True, capture_output=True)
 
     def test_launcher_help_without_machine_configuration(self):
         (self.infra / "bin/workspace-env").unlink()
@@ -88,15 +91,15 @@ exec env HOME="$infra/home" DATA_ROOT="$infra/state" TRAJ_ROOT="${infra%/*}/runs
         self.assertIn("usage: launch_single_node.sh", help_text)
         self.assertIn("--prepare-only", help_text)
         self.assertIn("--storage-root", help_text)
+        self.assertIn("--team-config PATH", help_text)
         self.assertFalse((self.infra / "launches").exists())
 
     def test_mixed_prepare_with_private_direct_gateway(self):
-        args = ("--team", "mixed-runtimes", "--prepare-only")
-        self.assertNotEqual(self.invoke(*args).returncode, 0)
+        self.assertNotEqual(self.invoke("--prepare-only", team_config=MIXED_TEAM).returncode, 0)
         key = self.infra / "direct-key"
         key.write_text("sk-offline-fixture-only")
         key.chmod(0o600)
-        r = self.invoke(*args, extra_env={"OPENAI_API_KEY_FILE": str(key)})
+        r = self.invoke("--prepare-only", team_config=MIXED_TEAM, extra_env={"OPENAI_API_KEY_FILE": str(key)})
         self.assertEqual(r.returncode, 0, r.stderr)
         launch = Path(r.stdout.splitlines()[0].removeprefix("Launch: "))
         self.assertFalse(any(key.read_text() in p.read_text() for p in launch.rglob("*") if p.is_file()))
@@ -108,9 +111,9 @@ exec env HOME="$infra/home" DATA_ROOT="$infra/state" TRAJ_ROOT="${infra%/*}/runs
         (self.root / "Agensh").mkdir()
         helper = self.infra / "bin/workspace-env"
         helper.write_text(helper.read_text().replace('cd "$AGENSH_SOURCE_ROOT"', 'cd "$AGENSH_CODE_ROOT/Agensh"'))
-        result = subprocess.run([str(extension / "scripts/launch_single_node.sh"), "--team", "sol1-luna15",
+        result = subprocess.run([str(extension / "scripts/launch_single_node.sh"), "--team-config", DEFAULT_TEAM,
                                  "--task", TASK, "--minutes", "1", "--storage-root", str(self.storage), "--prepare-only"],
-                                env={"PATH": os.environ["PATH"]}, text=True, capture_output=True)
+                                cwd=extension, env={"PATH": os.environ["PATH"]}, text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("refusing to run another checkout", result.stderr)
         self.assertFalse((self.infra / "launches").exists())
@@ -137,11 +140,10 @@ exec env HOME="$infra/home" DATA_ROOT="$infra/state" TRAJ_ROOT="${infra%/*}/runs
         key = self.infra / "direct-key"
         key.write_text("sk-offline-fixture-only")
         key.chmod(0o600)
-        args = ("--team", "mixed-runtimes", "--prepare-only")
-        failed = self.invoke(*args, token=False)
+        failed = self.invoke("--prepare-only", team_config=MIXED_TEAM, token=False)
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("OPENAI_API_KEY_FILE", failed.stderr)
-        result = self.invoke(*args, token=False, extra_env={"OPENAI_API_KEY_FILE": str(key)})
+        result = self.invoke("--prepare-only", team_config=MIXED_TEAM, token=False, extra_env={"OPENAI_API_KEY_FILE": str(key)})
         self.assertEqual(result.returncode, 0, result.stderr)
         launch = Path(result.stdout.splitlines()[0].removeprefix("Launch: "))
         generated = launch / "generated"
@@ -194,18 +196,17 @@ exec env HOME="$infra/home" DATA_ROOT="$infra/state" TRAJ_ROOT="${infra%/*}/runs
         config.write_text(
             json.dumps({"agents": [{"runtime": "codex", "route": "ghc", "model": "gpt-5.4"}]})
         )
-        args = ("--team", "mixed-runtimes", "--prepare-only")
         (self.infra / "config/compose.override.yml").write_text(
             "services:\n  openai-egress: {cgroup_parent: private.slice}\n"
         )
         machine = self.infra / "config/launch.json"
         machine.write_text(json.dumps({"AGENT_IMAGE_TAG": "test"}))
-        self.assertIn("LLM_UPSTREAM", self.invoke(*args, token=False).stderr)
+        self.assertIn("LLM_UPSTREAM", self.invoke("--prepare-only", team_config=MIXED_TEAM, token=False).stderr)
         machine.write_text(
             json.dumps({"AGENT_IMAGE_TAG": "test", "LLM_UPSTREAM": "http://fixture.invalid"})
         )
-        self.assertIn("LLM_UPSTREAM_TOKEN", self.invoke(*args, token=False).stderr)
-        result = self.invoke(*args)
+        self.assertIn("LLM_UPSTREAM_TOKEN", self.invoke("--prepare-only", team_config=MIXED_TEAM, token=False).stderr)
+        result = self.invoke("--prepare-only", team_config=MIXED_TEAM)
         self.assertEqual(result.returncode, 0, result.stderr)
         launch = Path(result.stdout.splitlines()[0].removeprefix("Launch: "))
         services = next(launch.glob("generated/*.services")).read_text().splitlines()
@@ -213,7 +214,7 @@ exec env HOME="$infra/home" DATA_ROOT="$infra/state" TRAJ_ROOT="${infra%/*}/runs
         self.assertNotIn("openai-egress", services)
 
     def test_mixed_profile_rejected_before_launch_files_or_model_access(self):
-        res = self.invoke('--team', 'mixed-runtimes', '--profile', '--prepare-only', token=False)
+        res = self.invoke('--profile', '--prepare-only', team_config=MIXED_TEAM, token=False)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('Copilot-only', res.stderr)
         self.assertFalse((self.infra / 'launches').exists())
@@ -259,12 +260,52 @@ exec env HOME="$infra/home" DATA_ROOT="$infra/state" TRAJ_ROOT="${infra%/*}/runs
 
     def test_relative_storage_root_from_callers_directory(self):
         result = subprocess.run([str(self.root / "Agensh/scripts/launch_single_node.sh"),
-                                 "--team", "sol1-luna15", "--task", TASK, "--minutes", "5",
+                                 "--team-config", str(self.root / "Agensh" / DEFAULT_TEAM), "--task", TASK, "--minutes", "5",
                                  "--storage-root", "disk/alternative-store", "--prepare-only"],
                                 cwd=self.storage.parents[1], env={"PATH": os.environ["PATH"],
                                 "LLM_UPSTREAM_TOKEN": "fixture"}, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(list((self.infra / "launches").glob("*/launch.json"))), 1)
+
+    def test_explicit_config_relative_to_caller_preserves_frozen_team(self):
+        source = self.root / "Agensh" / DEFAULT_TEAM
+        caller = self.root / "caller"
+        folder = caller / "comparison group"
+        folder.mkdir(parents=True)
+        relocated = folder / "sol-1-luna-15.json"
+        shutil.copyfile(source, relocated)
+        (folder / "config.json").write_text("{}")  # Must not be discovered or selected.
+
+        snapshots = []
+        for path, label in [(source, "sol1-luna15"), (relocated.relative_to(caller), relocated.stem)]:
+            result = self.invoke("--prepare-only", team_config=path, cwd=caller)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            launch = Path(result.stdout.splitlines()[0].removeprefix("Launch: "))
+            manifest = json.loads((launch / "launch.json").read_text())
+            self.assertEqual(manifest["team"], label)
+            (snapshot,) = (launch / "generated").glob("team.*.json")
+            data = json.loads(snapshot.read_text())
+            self.assertEqual(data["input"], json.loads(source.read_text()))
+            self.assertTrue(launch.name.startswith(data["team_slug"] + "_"))
+            self.assertTrue(launch.name.endswith("_" + data["config_hash"]))
+            snapshots.append(data)
+        self.assertEqual(snapshots[0], snapshots[1])
+
+    def test_team_selector_requires_one_json_file_not_a_name_or_directory(self):
+        # Even a directory containing a valid config.json is not a file argument.
+        folder = (self.root / "Agensh" / DEFAULT_TEAM).parent
+        for path in (folder, "sol1-luna15", "missing.json"):
+            result = self.invoke("--prepare-only", team_config=path)
+            self.assertNotEqual(result.returncode, 0)
+        old_flag = self.invoke("--team", DEFAULT_TEAM, "--prepare-only", team_config=None)
+        self.assertNotEqual(old_flag.returncode, 0)
+        duplicate = self.invoke("--team-config", DEFAULT_TEAM, "--prepare-only")
+        self.assertIn("exactly one --team-config", duplicate.stderr)
+        self.assertNotEqual(duplicate.returncode, 0)
+        invalid = self.root / "not-a-team.json"
+        invalid.write_text("{}")
+        self.assertIn("nonempty agents list", self.invoke("--prepare-only", team_config=invalid).stderr)
+        self.assertFalse((self.infra / "launches").exists())
 
     def test_profile_only_affects_workers_and_never_opens_store_during_prepare(self):
         baseline = self.invoke("--prepare-only")
@@ -326,7 +367,7 @@ exec env HOME="$infra/home" DATA_ROOT="$infra/state" TRAJ_ROOT="${infra%/*}/runs
         self.assertFalse(base.exists())
 
     def test_invalid_inputs_or_missing_credential_fail_closed(self):
-        for args in [("--team", "../escape"), ("--minutes", "0"), ("--task", "unknown"),
+        for args in [("--minutes", "0"), ("--task", "unknown"),
                      ("--storage-root", str(self.root))]:
             self.assertNotEqual(self.invoke(*args, "--prepare-only").returncode, 0)
         self.assertFalse((self.infra / "launches").exists())
@@ -361,7 +402,7 @@ case "$1:$2:$3" in
   *) exit 91;;
 esac
 """)
-        result = self.invoke("--team", "mixed-runtimes")
+        result = self.invoke(team_config=MIXED_TEAM)
         self.assertEqual(result.returncode, 17, result.stderr)
         (receipt_file,) = (self.storage / "runs/trajectories").glob("*/worker-runtime.json")
         receipt = json.loads(receipt_file.read_text())
@@ -430,6 +471,7 @@ esac
         argv = (self.infra / "home/dispatch").read_text().splitlines()
         self.assertEqual(argv[-2:], ["bash", str(self.root / "Agensh/scripts/launch_single_node.sh")])
         self.assertIn(f"RUN_ID={dest.name}", argv)
+        self.assertIn(f"AGENT_CONFIG={self.root / 'Agensh' / DEFAULT_TEAM}", argv)
         self.assertIn(f"ENV_DIR={dest}/profiles", argv)
         self.assertIn("HOURS=1.5", argv)
         self.assertNotIn("local-fixture-test-token", "\n".join(argv))

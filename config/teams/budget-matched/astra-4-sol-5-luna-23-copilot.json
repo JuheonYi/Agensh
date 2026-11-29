@@ -1,0 +1,22 @@
+{
+  "agents": [
+    {"model": "gpt-5.6-sol"},
+    {"count": 3, "model": "gpt-5.6-luna"},
+    {"model": "gpt-6-astra"},
+    {"model": "gpt-5.6-luna"},
+    {"model": "gpt-5.6-sol"},
+    {"count": 3, "model": "gpt-5.6-luna"},
+    {"model": "gpt-5.6-sol"},
+    {"model": "gpt-5.6-luna"},
+    {"model": "gpt-6-astra"},
+    {"count": 7, "model": "gpt-5.6-luna"},
+    {"model": "gpt-6-astra"},
+    {"model": "gpt-5.6-luna"},
+    {"model": "gpt-5.6-sol"},
+    {"count": 3, "model": "gpt-5.6-luna"},
+    {"model": "gpt-5.6-sol"},
+    {"model": "gpt-5.6-luna"},
+    {"model": "gpt-6-astra"},
+    {"count": 3, "model": "gpt-5.6-luna"}
+  ]
+}

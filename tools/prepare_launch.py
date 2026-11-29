@@ -22,19 +22,25 @@ CODE_ROOT = SOURCE.parent
 
 
 def cli():
-    p = argparse.ArgumentParser(prog="launch_single_node.sh", description=__doc__)
+    p = argparse.ArgumentParser(prog="launch_single_node.sh", description=__doc__, allow_abbrev=False)
     p.add_argument("--storage-root", required=True, type=Path,
                    help="Provisioned storage directory containing datasets/, runs/ and .infra/ (not the code checkout)")
     p.add_argument("--helper-dir", type=Path, help="Trusted directory containing workspace-env and in-env (default: STORAGE/.infra/bin)")
-    p.add_argument("--team", required=True, help="Agensh/config/teams/<name>/config.json")
+    p.add_argument("--team-config", required=True, action="append", type=Path, metavar="PATH",
+                   help="One team JSON file (relative to the caller's directory or absolute)")
     p.add_argument("--task", required=True, action="append", help="ProgramBench instance ID (repeatable)")
     p.add_argument("--minutes", required=True, type=int, help="Inference budget per task")
-    p.add_argument("--profile", action="store_true", help="Record the Copilot workers of each task in its trajectory/profiler directory")
+    p.add_argument("--profile", action="store_true", help="Record the workers of each task in its trajectory/profiler directory")
     p.add_argument("--prepare-only", action="store_true",
                    help="Generate private files and validate Compose locally; no containers, model calls or evaluation")
     a = p.parse_args()
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", a.team) or a.minutes < 1:
-        p.error("expected a team name and a positive integer minute budget")
+    if len(a.team_config) != 1:
+        p.error("pass exactly one --team-config PATH per launch")
+    a.team_config = a.team_config[0].expanduser().resolve(strict=True)
+    if not a.team_config.is_file():
+        p.error(f"--team-config must point to a file, not a directory or special file: {a.team_config}")
+    if a.minutes < 1:
+        p.error("expected a positive integer minute budget")
     if len(set(a.task)) != len(a.task) or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", t) for t in a.task):
         p.error("invalid or duplicate task ID")
     return a
@@ -266,12 +272,15 @@ def main():
     for name in needed_helpers:
         if not (helpers / name).is_file() or not os.access(helpers / name, os.X_OK):
             raise ValueError(f'missing executable helper: {helpers / name}')
-    team = SOURCE / "config/teams" / args.team / "config.json"
-    if not team.is_file():
-        raise ValueError(f"unknown team: {team}")
+    team = args.team_config
+    # Display only; run identity comes from the resolved workers, not the filename.
+    team_label = team.parent.name if team.name == "config.json" else team.stem
     resolved = team_config.load(team)
-    if args.profile and any(worker_runtimes.selection(w)[0] != "copilot" for w in resolved["workers"]):
-        raise ValueError("--profile requires a Copilot-only team")
+    profiler_program = None
+    if args.profile:
+        from worker_profiling import stage, prepare_worker_paths
+        expected = {w['agent']: worker_runtimes.engine(w).profiler_provider for w in resolved['workers']}
+        profiler_program = stage(infra, set(expected.values()))
     for task in args.task:
         registry = CODE_ROOT / "ProgramBench/src/programbench/data/tasks" / task
         if not (registry / "task.yaml").is_file():
@@ -302,10 +311,6 @@ def main():
         generated = Path(options["PBENCH_COMPOSE_DIR"])
         shutil.copyfile(SOURCE / "docker/docker-compose.pbench.yml", generated / "pbench-overlay.yml")
         shutil.copyfile(infra / "config/compose.override.yml", generated / "machine-overlay.yml")
-        profiler_program = None
-        if args.profile:
-            from worker_profiling import stage, prepare_worker_paths
-            profiler_program = stage(infra)
         stores, scopes, runtimes = {}, [], {}
         ports, networks, images = set(), set(), set()
         for task in args.task:
@@ -329,7 +334,7 @@ def main():
                         for kinds in runtimes.values() if (c := kinds.get('codex'))}
         (launch / "launch.json").write_text(json.dumps({
             **({"codex_images": codex_images} if codex_images else {}),
-            "run_id": rid, "team": args.team, "tasks": args.task, "minutes": args.minutes,
+            "run_id": rid, "team": team_label, "tasks": args.task, "minutes": args.minutes,
             "storage_root": str(storage),
             **({"profiler": stores} if args.profile else {}),
             "profile_suffix": options["PROFILE_SUFFIX"], "ports": sorted(ports),
@@ -360,7 +365,7 @@ def main():
         from worker_profiling import observers, report_measurements
         with observers(profiler_program, scopes, launch, env) as manager:
             rc = subprocess.call(command, env=env, cwd=SOURCE)
-        report_measurements(stores, [w['agent'] for w in resolved['workers']], rc, manager.returncode,
+        report_measurements(stores, expected, rc, manager.returncode,
                             profiler_program / "worker/agent-profiler")
         return rc
 
