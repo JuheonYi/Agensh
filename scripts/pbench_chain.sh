@@ -118,46 +118,119 @@ wait_for_docker() {
     log "docker daemon ready"
 }
 
-salvage_interrupted() {
-    # An incomplete worker archive must be recovered before any automatic cleanup.
-    if [ ! -d "$DATA_DIR" ]; then return 0; fi
-    sudo -n python3 "$ROOT/agent/archive.py" check "$DATA_DIR" || return 1
-    local current
-    current=$(ls "$OUT_ROOT" 2>/dev/null | grep '__' | grep -vE '\.archived$|\.aborted$|\.interrupted$' | head -1)
-    if [ -z "$current" ]; then
-        log "no in-flight task dir; wiping stale DATA_DIR"
-        (cd "$ROOT" && make clean PROFILE="$PROFILE") >>"$LOG" 2>&1 || true
-        return 0
-    fi
-    log "salvaging interrupted task: $current"
-    local retry=0
-    while [ $retry -lt 36 ]; do
-        if curl -fsS "http://localhost:${EDGE_HTTP_PORT}/api/v1/version" >/dev/null 2>&1; then break; fi
-        retry=$((retry+1)); sleep 5
+publish_rc() {
+    local tmp
+    tmp=$(mktemp -- "$1.tmp.XXXXXXXX") || return 1
+    if printf '%s\n' "$2" > "$tmp" && mv -fT -- "$tmp" "$1"; then return 0; fi
+    rm -f -- "$tmp"
+    return 1
+}
+
+# The live receipt and its archived copy refer to this exact task/SUFFIX.
+# Neither an archive filename nor profiler coverage is a runner exit status.
+run_rc() {
+    local file value rc=''
+    for file in "$PBENCH_OUTPUT_DIR/pbench-$1-$SUFFIX.rc" "$TRAJ_ROOT/$1.$SUFFIX/run.rc"; do
+        [[ -e $file || -L $file ]] || continue
+        [[ -f $file && ! -L $file ]] && IFS= read -r value < "$file" || return 1
+        [[ $value =~ ^(0|[1-9][0-9]{0,2})$ && $value -le 255 ]] || return 1
+        cmp -s -- "$file" <(printf '%s\n' "$value") || return 1
+        [[ -z $rc || $rc == "$value" ]] || return 1
+        rc=$value
     done
-    if ! curl -fsS "http://localhost:${EDGE_HTTP_PORT}/api/v1/version" >/dev/null 2>&1; then
-        log "gitea not reachable — starting stack for salvage"
-        (cd "$ROOT" && make up PROFILE="$PROFILE" SERVICES="mysql gitea nginx-edge") >>"$LOG" 2>&1 || log "WARN: make up failed during salvage"
-        sleep 30
+    [[ -n $rc ]] && printf '%s\n' "$rc"
+}
+
+prior_attempt() {
+    local path
+    for path in "$OUT_ROOT/$1" "$OUT_ROOT/$1.$SUFFIX.archived" "$TRAJ_ROOT/$1.$SUFFIX/"{out,data-root,run.rc} \
+                "$PBENCH_OUTPUT_DIR/pbench-$1-$SUFFIX."{log,rc}; do
+        [[ ! -e $path && ! -L $path ]] || return 0
+    done
+    return 1
+}
+
+require_successful_output() {
+    local task=$1 dir=$2 dst="$TRAJ_ROOT/$1.$SUFFIX" rc marker
+    rc=$(run_rc "$task") || { log "REFUSE $task: missing, invalid or conflicting runner rc"; return 1; }
+    [[ $rc == 0 ]] || { log "REFUSE $task: runner exited $rc"; return "$rc"; }
+    for marker in RUN_FAILED EXPORT_FAILED; do
+        if [[ -e $dir/$marker || -L $dir/$marker || -e $dst/out/$marker || -L $dst/out/$marker ]]; then
+            log "REFUSE $task: $marker"; return 1
+        fi
+    done
+    # The exporter guarantees a root compile.sh. An empty fallback tar is not a submission.
+    if [[ ! -f $dir/submission.tar.gz ]] ||
+       ! (set -o pipefail; tar -tzf "$dir/submission.tar.gz" | grep -Ex '(\./)?compile\.sh' >/dev/null); then
+        log "REFUSE $task: missing or invalid submission"; return 1
     fi
-    sudo rm -f "$OUT_ROOT/$current/submission.tar.gz" "$OUT_ROOT/$current/export.log"
-    local team_url="http://chairman:$(sudo grep -E '^GITEA_ADMIN_PASSWORD=' "$ENV_FILE" 2>/dev/null | cut -d= -f2)@localhost:${EDGE_HTTP_PORT}/pbench/main.git"
-    if python3 "$ROOT/tools/pbench_submission.py" export \
-            --from-gitea "$team_url" --task "$current" --out-dir "$OUT_ROOT" \
-            >>"$OUT_ROOT/$current/export.log" 2>&1; then
-        log "salvage: submission re-exported"
-    else
-        log "WARN: salvage export failed, submission.tar.gz will be empty"
-        echo "salvage export failed" > "$OUT_ROOT/$current/export.log" || true
+}
+
+require_evaluable() {
+    local task=$1 dir=$2 dst="$TRAJ_ROOT/$1.$SUFFIX"
+    if [[ -d $OUT_ROOT/$task && -d $OUT_ROOT/$task.$SUFFIX.archived ]]; then
+        log "REFUSE $task: conflicting working and archived outputs"; return 1
     fi
-    snapshot_run_and_clean "$current" || return 1
-    log "salvage complete for $current (eval deferred to Phase 2)"
+    require_successful_output "$task" "$dir" || return $?
+    [[ -f $dst/out/submission.tar.gz ]] && cmp -s -- "$dir/submission.tar.gz" "$dst/out/submission.tar.gz" || {
+        log "REFUSE $task: submission differs from its snapshot"; return 1;
+    }
+    verify_snapshot "$dst" || { log "REFUSE $task: incomplete worker archives"; return 1; }
+}
+
+# archive.check verifies each present worker, not whether a worker directory
+# disappeared. Compare the roster as well, using the original team or profile.
+verify_snapshot() {
+    python3 -B - "$ROOT" "$1" "$ENV_FILE" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from agent.archive import check
+from tools.team_config import archived
+
+dst, profile = map(Path, sys.argv[2:])
+data = dst / "data-root"
+try:
+    workers = {p.name for p in (data / "agents").iterdir() if p.is_dir()}
+    if archived(dst, workers) is None:
+        env = dict(line.split("=", 1) for line in profile.read_text().splitlines() if "=" in line)
+        expected = {f"{env['ORG_NAME']}-worker{i+1}" for i in range(int(env['PBENCH_WORKERS_PER_TEAM']))}
+        if not workers or workers != expected:
+            raise ValueError("worker roster does not match the run profile")
+    failures = check(data)
+    if failures:
+        raise ValueError("; ".join(failures))
+except (OSError, ValueError, KeyError) as error:
+    sys.exit(f"Invalid snapshot {dst}: {error}")
+PY
+}
+
+salvage_interrupted() {
+    [[ -d $DATA_DIR ]] || return 0
+    local t dir current='' dst matched=0
+    for dir in "$OUT_ROOT"/*/; do
+        [[ -d $dir ]] || continue
+        t=${dir%/}; t=${t##*/}
+        case "$t" in *.archived|*.aborted|*.interrupted) continue;; esac
+        [[ -z $current ]] || { log "REFUSE ambiguous live state; preserving $DATA_DIR"; return 1; }
+        current=$t
+    done
+    for t in "${TASKS[@]}"; do
+        [[ $t != "$current" ]] || matched=1
+    done
+    (( matched )) || { log "REFUSE unattributed live state; preserving $DATA_DIR"; return 1; }
+    dst="$TRAJ_ROOT/$current.$SUFFIX"
+    # The resume loop validates existing snapshots; never overwrite one here.
+    [[ ! -e $dst/data-root && ! -e $dst/out && ! -e $dst/run.rc ]] || return 0
+    require_successful_output "$current" "$OUT_ROOT/$current" || return $?
+    snapshot_run_and_clean "$current"
 }
 
 snapshot_run_and_clean() {
     # Preserve both service data and task output, then verify source and copied archives.
-    local task="$1"
+    local task="$1" rc
     local dst="$TRAJ_ROOT/${task}.${SUFFIX}"
+    rc=$(run_rc "$task") || { log "REFUSE snapshot/cleanup for $task: unknown run outcome"; return 1; }
     log "snapshotting $task -> $dst"
     sudo mkdir -p "$dst" || return 1
     if [ -d "$DATA_DIR" ]; then
@@ -181,8 +254,14 @@ snapshot_run_and_clean() {
         python3 "$ROOT/tools/seed_cache.py" share "$OUT_ROOT/$task/bin/executable" \
             "$dst/out/bin/executable" || return 1
     fi
+    # This records only the runner exit, even when export/archive validation fails.
+    publish_rc "$dst/run.rc" "$rc" || return 1
     sudo -n python3 "$ROOT/agent/archive.py" check "$DATA_DIR" || return 1
-    sudo -n python3 "$ROOT/agent/archive.py" check "$dst/data-root" || return 1
+    if [[ $rc == 0 ]]; then
+        require_evaluable "$task" "$OUT_ROOT/$task" || return $?
+    else
+        python3 "$ROOT/agent/archive.py" check "$dst/data-root" || return 1
+    fi
     log "make clean PROFILE=$PROFILE (out/$task preserved for Phase 2 eval)"
     (cd "$ROOT" && make clean PROFILE="$PROFILE") >>"$LOG" 2>&1 \
         || log "WARN: make clean returned non-zero"
@@ -192,13 +271,7 @@ eval_and_archive() {
     local task="$1"
     local task_out="$OUT_ROOT/$task"
     local dst="$TRAJ_ROOT/${task}.${SUFFIX}"
-    if [ ! -d "$task_out" ]; then
-        log "SKIP eval $task: no $task_out (already archived?)"
-        return 0
-    fi
-    if [ ! -f "$task_out/submission.tar.gz" ]; then
-        log "WARN eval $task: no submission.tar.gz — running eval anyway"
-    fi
+    require_evaluable "$task" "$task_out" || return $?
     log "eval: $task"
     local pbench_tmp="$task_out/_evaltmp"
     rm -rf "$pbench_tmp"; mkdir -p "$pbench_tmp"
@@ -208,28 +281,22 @@ eval_and_archive() {
           TMPDIR="$pbench_tmp" \
           PATH="$HOME/.local/bin:$PATH" \
           uv run programbench eval "$OUT_ROOT" --filter "$task" --image-tag task_cleanroom_v6 ) >>"$LOG" 2>&1 \
-            || log "WARN: eval $task returned non-zero"
+            || { local rc=$?; log "ERROR: eval $task exited $rc; preserving output"; return "$rc"; }
     else
         log "FATAL eval $task: uv not on PATH"
         return 1
     fi
-    report_score "$task"
     local eval_json="$task_out/$task.eval.json"
-    if [ -f "$eval_json" ] && [ -d "$dst/out" ]; then
-        sudo cp -a "$eval_json" "$dst/out/" \
-            && sudo chown "$(id -u):$(id -g)" "$dst/out/$task.eval.json" 2>/dev/null || true
-        log "eval.json copied into trajectory: $dst/out/"
-    fi
-    sudo mv "$task_out" "${task_out}.${SUFFIX}.archived" 2>/dev/null || true
+    [[ -s $eval_json ]] || { log "ERROR: evaluator produced no result for $task"; return 1; }
+    report_score "$task" || return 1
+    sudo cp -a "$eval_json" "$dst/out/" && sudo chown "$(id -u):$(id -g)" "$dst/out/$task.eval.json" || return 1
+    sudo mv -T "$task_out" "${task_out}.${SUFFIX}.archived"
 }
 
 report_score() {
     # This diagnostic counts raw attempt rows; use tools/pbench_score_report.py
     # for the official canonical-kept score when comparing experiments.
-    local task="$1"
-    local eval_json="$OUT_ROOT/$task/$task.eval.json"
-    if [ -f "$eval_json" ]; then
-        python3 - "$eval_json" "$task" <<'PY' | tee -a "$LOG" "$SUMMARY"
+    (set -o pipefail; python3 - "$OUT_ROOT/$1/$1.eval.json" "$1" <<'PY' | tee -a "$LOG" "$SUMMARY"
 import json,sys,collections
 p=sys.argv[1]; task=sys.argv[2]
 d=json.load(open(p))
@@ -239,10 +306,7 @@ passed=c.get("passed",0); total=len(tr)
 pct=(100*passed/total) if total else 0
 print(f"SCORE {task}: {pct:.2f}% ({passed}/{total}) breakdown={dict(c)}")
 PY
-    else
-        log "SCORE $task: NO eval.json at $eval_json"
-        echo "SCORE $task: NO eval.json" >> "$SUMMARY"
-    fi
+    )
 }
 
 launch_task() {
@@ -264,7 +328,6 @@ PY
     cd "$ROOT" || { log "FATAL: cd $ROOT failed"; return 1; }
     local run_log="$PBENCH_OUTPUT_DIR/pbench-${task}-${SUFFIX}.log"
     local rcfile="$PBENCH_OUTPUT_DIR/pbench-${task}-${SUFFIX}.rc"
-    rm -f "$rcfile"
     { nohup env \
         TASK="$task" \
         HOURS="$hours" \
@@ -274,20 +337,22 @@ PY
         PATH="$HOME/.local/bin:$PATH" \
         SKIP_EVAL=1 \
         "$ROOT/scripts/pbench_run.sh" \
-        > "$run_log" 2>&1
-      echo $? > "$rcfile"
+        >> "$run_log" 2>&1
+      publish_rc "$rcfile" "$?"
     } &
     local pid=$!
     disown
     log "launched $task pid=$pid"
     while kill -0 "$pid" 2>/dev/null; do sleep 60; done
-    local rc; rc="$(cat "$rcfile" 2>/dev/null || true)"; rc="${rc:-unknown}"
+    local rc; rc=$(run_rc "$task") || rc=unknown
     log "$task pid=$pid exited rc=$rc"
     if [ "$rc" != "0" ]; then
         mkdir -p "$OUT_ROOT/$task" 2>/dev/null || true
         echo "run failed rc=$rc at $(date -u +%FT%TZ); see out/pbench-${task}-${SUFFIX}.log" \
             > "$OUT_ROOT/$task/RUN_FAILED" 2>/dev/null || true
         log "WARN: $task RUN FAILED (rc=$rc) — marked RUN_FAILED; any eval of it is meaningless"
+        [[ $rc =~ ^[1-9][0-9]*$ && $rc -le 255 ]] && return "$rc"
+        return 1
     fi
     return 0
 }
@@ -301,22 +366,28 @@ PHASE="${PHASE:-both}"
 wait_for_docker || exit 1
 if [ "$PHASE" != "eval" ]; then
     allocate_ports || exit 1
-    salvage_interrupted
+    salvage_interrupted || exit $?
 fi
 
 if [ "$PHASE" = "both" ] || [ "$PHASE" = "run" ]; then
 log "=== Phase 1: RUN (SKIP_EVAL=1) ==="
 for t in "${TASKS[@]}"; do
-    if [ -d "$OUT_ROOT/${t}.${SUFFIX}.archived" ]; then
-        log "skipping $t (already archived by this launch)"
+    archived="$OUT_ROOT/$t.$SUFFIX.archived"
+    if prior_attempt "$t"; then
+        dir="$OUT_ROOT/$t"; [[ ! -d $archived ]] || dir=$archived
+        require_evaluable "$t" "$dir" || exit $?
+        log "skipping inference for $t (verified existing run)"
         continue
     fi
-    if [ -d "$OUT_ROOT/$t" ] && [ -f "$OUT_ROOT/$t/submission.tar.gz" ]; then
-        log "skipping run for $t (submission already present from prior salvage)"
-        continue
-    fi
-    launch_task "$t" || exit 1
-    snapshot_run_and_clean "$t" || exit 1
+    [[ ! -e $DATA_DIR ]] || { log "REFUSE new inference over existing $DATA_DIR"; exit 1; }
+    # Claim even the interval before the runner creates its output directory.
+    (set -C; : > "$PBENCH_OUTPUT_DIR/pbench-$t-$SUFFIX.log") || {
+        log "REFUSE duplicate inference for $t"; exit 1;
+    }
+    rc=0
+    launch_task "$t" || rc=$?
+    snapshot_run_and_clean "$t" || exit $?
+    [ "$rc" -eq 0 ] || exit "$rc"
 done
 log "=== Phase 1 complete ==="
 fi
@@ -324,11 +395,16 @@ fi
 if [ "$PHASE" = "both" ] || [ "$PHASE" = "eval" ]; then
 log "=== Phase 2: EVAL ==="
 for t in "${TASKS[@]}"; do
-    if [ -d "$OUT_ROOT/${t}.${SUFFIX}.archived" ]; then
-        log "eval-skip $t (already archived)"
+    archived="$OUT_ROOT/$t.$SUFFIX.archived"
+    if [[ -d $archived ]]; then
+        require_evaluable "$t" "$archived" || exit $?
+        [[ -s $archived/$t.eval.json ]] && cmp -s -- "$archived/$t.eval.json" "$TRAJ_ROOT/$t.$SUFFIX/out/$t.eval.json" || {
+            log "REFUSE $t: missing or inconsistent archived evaluation"; exit 1;
+        }
+        log "eval-skip $t (verified existing evaluation)"
         continue
     fi
-    eval_and_archive "$t"
+    eval_and_archive "$t" || exit $?
 done
 log "=== Phase 2 complete ==="
 fi

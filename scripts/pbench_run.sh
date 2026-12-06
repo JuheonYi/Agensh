@@ -640,9 +640,14 @@ main() {
     log "wall-clock budget elapsed; exporting + evaluating"
 
     trap - EXIT
-    export_submission || true
+    local export_rc=0
+    export_submission || export_rc=$?
     quiesce_agents || die "incomplete shutdown archives; preserving containers and DATA_ROOT for recovery"
     make down PROFILE="$PROFILE" >/dev/null 2>&1 || true
+    if (( export_rc )); then
+        log "export failed; preserving output for recovery, not evaluating"
+        return "$export_rc"
+    fi
 
     if [ "${SKIP_EVAL:-0}" = "1" ]; then
         log "SKIP_EVAL=1 → deferring programbench eval (submission left at $OUT_DIR/$TASK/submission.tar.gz)"
@@ -669,18 +674,18 @@ main() {
         ( cd "$PB_REPO" && "${in_slice[@]}" env PROGRAMBENCH_DOCKER_EXECUTABLE="$PROGRAMBENCH_DOCKER_EXECUTABLE" \
             TMPDIR="$pbench_tmp" \
             "$uv_bin" run programbench eval "$OUT_DIR" --filter "$TASK" --image-tag task_cleanroom_v6 ) \
-            || log "WARN: programbench eval returned non-zero"
+            || return $?
     elif [ -n "$programbench_bin" ]; then
         "${in_slice[@]}" env PROGRAMBENCH_DOCKER_EXECUTABLE="$PROGRAMBENCH_DOCKER_EXECUTABLE" \
             TMPDIR="$pbench_tmp" "$programbench_bin" eval "$OUT_DIR" --filter "$TASK" --image-tag task_cleanroom_v6 \
-            || log "WARN: eval non-zero"
+            || return $?
     else
         die "neither 'uv' nor 'programbench' on PATH — cannot evaluate (task #4 eval side must be installed)"
     fi
 
     local eval_json="$OUT_DIR/$TASK/$TASK.eval.json"
-    [ -f "$eval_json" ] && log "eval.json written: $eval_json" \
-        || log "WARN: eval.json not found at $eval_json"
+    [ -s "$eval_json" ] || die "eval.json missing at $eval_json"
+    log "eval.json written: $eval_json"
 }
 
 main "$@"

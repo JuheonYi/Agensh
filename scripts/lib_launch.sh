@@ -66,9 +66,9 @@ image_file_matches() {
 
 unfinished_runs() { ls "$1" 2>/dev/null | grep '__' | grep -vE '\.archived$|\.aborted$|\.interrupted$'; }
 
-EVAL_PIDS=()
 run_chain() {
-    local task p common rc
+    local task p common pid rc=0 eval_rc
+    local -a eval_pids=()
     for task in $TASKS; do
         p="$(task_profile "$task")"
         common=(
@@ -82,20 +82,23 @@ run_chain() {
         )
         log "starting $task (${HOURS}h) profile=$p"
         env "${common[@]}" PHASE=run PATH="$HOME/.local/bin:$PATH" \
-            "$ROOT/scripts/pbench_chain.sh" > "$PBENCH_OUTPUT_DIR/chain-$p.driver.log" 2>&1
-        rc=$?
+            "$ROOT/scripts/pbench_chain.sh" > "$PBENCH_OUTPUT_DIR/chain-$p.driver.log" 2>&1 || rc=$?
         if [ "$rc" -ne 0 ]; then
             log "RUN phase failed for $task (rc=$rc); not scheduling evaluation of an incomplete archive"
-            [ ${#EVAL_PIDS[@]} -eq 0 ] || wait "${EVAL_PIDS[@]}" 2>/dev/null || true
-            return "$rc"
+            break
         fi
         log "finished RUN $task (rc=$rc) — eval detached"
         # Evaluation consumes the exported submission while the next task runs.
         env "${common[@]}" PHASE=eval PATH="$HOME/.local/bin:$PATH" \
             nohup "$ROOT/scripts/pbench_chain.sh" >> "$PBENCH_OUTPUT_DIR/chain-$p.driver.log" 2>&1 &
-        EVAL_PIDS+=($!)
+        eval_pids+=($!)
         log "  eval $task pid=$! (runs alongside the next task)"
     done
-    [ ${#EVAL_PIDS[@]} -gt 0 ] && { log "waiting on ${#EVAL_PIDS[@]} detached eval(s)"; wait "${EVAL_PIDS[@]}" 2>/dev/null; }
+    for pid in "${eval_pids[@]}"; do
+        if wait "$pid"; then continue; else eval_rc=$?; fi
+        log "evaluation pid $pid exited $eval_rc"
+        [[ $rc != 0 ]] || rc=$eval_rc
+    done
+    [[ $rc == 0 ]] || return "$rc"
     log "ALL DONE"
 }
