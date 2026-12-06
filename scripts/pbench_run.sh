@@ -40,6 +40,7 @@ die() { echo "[pbench] FATAL: $*" >&2; exit 1; }
 
 source "$ROOT/scripts/lib_prompts.sh"
 source "$ROOT/scripts/lib_pbench_images.sh"
+source "$ROOT/scripts/lib_worker_bringup.sh"
 command -v envsubst >/dev/null 2>&1 || die "envsubst not found (apt install gettext-base); it renders the prompts under prompts/"
 
 ORCH="$(grep -E '^PBENCH_ORCHESTRATOR=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d ' \r' || true)"
@@ -213,11 +214,14 @@ mm_user_id() {
         "${MM_BASE}/api/v4/users/username/$1" \
         | jq -r 'select(.status_code == null) | .id // empty'
 }
-mm_post() {
-    mm_login || return 1
+mm_create_post() {
     curl -fsS -H "Authorization: Bearer $MM_ADMIN_TOKEN" -H 'Content-Type: application/json' \
         -X POST -d "$(jq -nc --arg c "$1" --arg m "$2" '{channel_id:$c, message:$m}')" \
-        "${MM_BASE}/api/v4/posts" >/dev/null 2>&1
+        "${MM_BASE}/api/v4/posts"
+}
+mm_post() {
+    mm_login || return 1
+    mm_create_post "$@" >/dev/null 2>&1
 }
 
 mm_dm_channel() {
@@ -341,28 +345,46 @@ deadline_reminder_loop() {
     post_deadline_reminder "$deadline" "$final" deadline-5m.txt
 }
 
-wake_stagger_for() {
-    # Switch by worker index, not elapsed time; startup/settle can exceed either target.
-    local _i="$1"
-    local _base="${PBENCH_WAKE_STAGGER_S:-30}"
-    local _switch=$(( ${PBENCH_WAKE_RAMP_SUBJ_S:-3600} / _base ))
-    if [ "$_i" -le "$_switch" ]; then
-        echo "$_base"
-    else
-        echo "${PBENCH_WAKE_FAST_STAGGER_S:-3}"
+activate_worker() {
+    local wi=$1 kickoff=$2 wname="${ORG_NAME}-worker$1" project="omcgitea-$PROFILE" dmch post states receipt
+    # Establish the DM before the new listener takes its first channel inventory.
+    dmch=$(mm_dm_channel "$wname") && [[ $dmch =~ ^[a-z0-9]{26}$ ]] || {
+        log "$wname: kickoff channel unavailable"; return 1;
+    }
+    if [[ ${PBENCH_STAGGERED_BRINGUP:-1} == 1 ]]; then
+        log "$wname: starting worker and mini-router"
+        make -s up PROFILE="$PROFILE" UP_FLAGS=--no-deps \
+            SERVICES="agent-worker$wi mini-router-worker$wi" >/dev/null || {
+            log "$wname: compose startup failed"; return 1;
+        }
     fi
-}
-
-start_agent_containers() {
-    local wi="$1" wname="$2" out try=1
-    until out="$(cd "$ROOT" && make up PROFILE="$PROFILE" UP_FLAGS=--no-deps \
-            SERVICES="agent-worker${wi} mini-router-worker${wi}" 2>&1)"; do
-        log "WARN: container start failed for $wname (try $try); retrying in ${PBENCH_START_RETRY_S:-30}s"
-        printf '%s\n' "$out" | tail -n 5 | while IFS= read -r l; do log "    $l"; done
-        try=$((try + 1))
-        sleep "${PBENCH_START_RETRY_S:-30}"
+    log "$wname: waiting for running containers and ACP socket"
+    while :; do
+        states=$(sudo docker inspect --format '{{.State.Status}}' \
+            "$project-agent-worker$wi-1" "$project-mini-router-worker$wi-1") || return 1
+        [[ "$states" == $'running\nrunning' ]] || {
+            log "$wname: unexpected worker/router state: ${states//$'\n'/,}"; return 1;
+        }
+        [[ ! -S "$PROFILE_DATA_DIR/acp/$wname/agent.sock" ]] || break
+        sleep 0.5
     done
-    log "started containers for $wname"
+    # Never resend a possibly accepted kickoff. Confirm this exact unedited post
+    # was ingested by this worker, not just stored by MM. No model turn is awaited.
+    post=$(mm_create_post "$dmch" "$kickoff" | jq -er '.id') && [[ $post =~ ^[a-z0-9]{26}$ ]] || {
+        log "$wname: kickoff POST failed or unconfirmed (not resending)"; return 1;
+    }
+    log "$wname: waiting for kickoff receipt post=$post"
+    [[ $wname =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+    while :; do
+        receipt=$(sudo docker exec -i "$project-mysql-1" sh -c \
+            'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -N -B -uomcgitea omcgitea' \
+            <<<"SELECT 1 FROM events WHERE agent='$wname' AND dedup_key='mattermost:post:$post:0';") || {
+            log "$wname: cannot read kickoff receipt"; return 1;
+        }
+        [[ $receipt != 1 ]] || break
+        sleep 1
+    done
+    log "woke $wname post=$post"
 }
 
 push_seed_and_drive() {
@@ -411,17 +433,11 @@ push_seed_and_drive() {
         && log "task issue opened" \
         || log "WARN: could not open task issue"
 
-    local stagger_s="${PBENCH_WAKE_STAGGER_S:-30}"
-    local fast_stagger_s="${PBENCH_WAKE_FAST_STAGGER_S:-3}"
-    local switch_at; switch_at=$(( ${PBENCH_WAKE_RAMP_SUBJ_S:-3600} / ${PBENCH_WAKE_STAGGER_S:-30} ))
-    local n_workers_wake wi wname dmch woke=0
+    local stagger_s="${PBENCH_WAKE_STAGGER_S:-3}" n_workers_wake
     n_workers_wake="$(grep -E '^PBENCH_WORKERS_PER_TEAM=' "$ENV_FILE" 2>/dev/null | cut -d= -f2)"
     n_workers_wake="${n_workers_wake:-4}"
-    if [ "$n_workers_wake" -gt "$switch_at" ]; then
-        log "waking $n_workers_wake agents by DM: ${stagger_s}s apart for the first $switch_at (one hour), then ${fast_stagger_s}s"
-    else
-        log "waking $n_workers_wake agents by DM, ${stagger_s}s apart"
-    fi
+    mm_login || return 1
+    log "activating $n_workers_wake workers at ${stagger_s}s intervals"
     # Charge activation time to the shared wall-clock budget, starting before ramp-up.
     PBENCH_RUN_T0=$(date +%s)
     export PBENCH_RUN_T0
@@ -434,31 +450,7 @@ push_seed_and_drive() {
         log "idle watchdog started BEFORE the ramp (pid $WATCHDOG_PID, ${_wd_secs}s)"
     fi
 
-    for wi in $(seq 1 "$n_workers_wake"); do
-        wname="${ORG_NAME}-worker${wi}"
-        _wake_started=$(date +%s)
-        if [ "${PBENCH_STAGGERED_BRINGUP:-1}" = "1" ]; then
-            start_agent_containers "$wi" "$wname"
-            sleep "${PBENCH_BRINGUP_SETTLE_S:-20}"
-        fi
-        dmch="$(mm_dm_channel "$wname" 2>/dev/null)" || dmch=""
-        if [ -z "$dmch" ]; then
-            dmch="$(mm_dm_channel "$wname" 2>/dev/null)" || dmch=""
-        fi
-        if [ -n "$dmch" ]; then
-            mm_post "$dmch" "$kickoff" >/dev/null 2>&1 \
-                && { woke=$((woke+1)); log "woke $wname ($woke/$n_workers_wake)"; } \
-                || log "WARN: DM wake failed for $wname"
-        else
-            log "WARN: no DM channel for $wname"
-        fi
-        if [ "$wi" -lt "$n_workers_wake" ]; then
-            _spent=$(( $(date +%s) - ${_wake_started:-$(date +%s)} ))
-            _remain=$(( $(wake_stagger_for "$wi") - _spent ))
-            [ "$_remain" -gt 0 ] && sleep "$_remain"
-        fi
-    done
-    log "wake complete: $woke/$n_workers_wake agents"
+    bringup_run "$n_workers_wake" "$stagger_s" 16 120 activate_worker "$kickoff" || return $?
 
     if [ -n "$ch" ]; then
         mm_post "$ch" "$kickoff" \

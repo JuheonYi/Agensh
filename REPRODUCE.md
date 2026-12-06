@@ -558,10 +558,14 @@ recorded revision, image IDs and reference hash with these outputs.
 
 ## Score
 
-Before accepting a result, check `RUN_FAILED`, `EXPORT_FAILED`, shutdown
-archives, `error_code` and `test_branch_errors`. ProgramBench can exit zero
-with incomplete branches, and the chain may evaluate after an inference or
-export failure.
+The chain only scores a task with a successful **runner** exit, a matching
+exported submission and verified worker shutdown archives. It uses the
+task/run-specific `pbench-<task>-<suffix>.rc` (published by atomic rename) or
+its trajectory copy `run.rc`; if both exist they must agree. `RUN_FAILED` or
+`EXPORT_FAILED` in the task output or its snapshot veto evaluation. This is
+the same check for a fresh run, resume and `PHASE=eval`. Profiler coverage
+status is independent of this receipt. Also check `error_code` and
+`test_branch_errors`: ProgramBench can exit zero with incomplete branches.
 
 For pytest-based branches, submitted project configuration can change JUnit
 test identities. The [Docker shim](scripts/pbench-docker-sudo.sh) can append
@@ -610,20 +614,30 @@ files. [pbench_chain.sh](scripts/pbench_chain.sh) copies trajectories, verifies
 both copies and refuses cleanup after incomplete archives or failed copies.
 Inspect those artifacts before destructive cleanup.
 
-After `EXPORT_FAILED`, the repository remains in profile data or its archived
+If evidence is missing, ambiguous or contradictory, the chain does not infer
+success from a tarball, re-export over it, start paid inference again, or
+clean unclaimed profile data. Preserve it for manual recovery. A successful
+legacy run with its original `.rc` can still be validated without a `run.rc`
+copy. After `EXPORT_FAILED`, the repository remains in profile data or its archived
 trajectory. Recover committed source with [pbench_submission.py](tools/pbench_submission.py)
 before scoring. Existing output or profile data must be preserved before a
 fresh launch; the runner rejects leftover state.
 
 ## Experimental conditions and release differences
 
-The team budget includes staggered startup. The default ramp targets 30 seconds
-per worker for the first 120 workers, then 3 seconds, with a serial 20-second
-settle wait. Actual startup can exceed those targets; later workers get less
-time. The ramp can overrun the budget and is followed by a minimum 60-second
-wait. See [pbench_run.sh](scripts/pbench_run.sh) for
-`PBENCH_WAKE_STAGGER_S`, `PBENCH_WAKE_FAST_STAGGER_S`,
-`PBENCH_WAKE_RAMP_SUBJ_S` and `PBENCH_BRINGUP_SETTLE_S`. Deadline reminders start
+The team budget includes staggered startup. This checkout submits one worker/router
+pair every 3 seconds from the outset (at most 16 activations in flight). Unlike
+the original 30-second/3-second ramp, there is no fixed 20-second settle wait.
+Each pair must start, expose its ACP socket, and ingest its own kickoff DM in
+the router queue within 120 seconds of submission. Spacing and timeout use
+the actual submission clock. A timed-out group retains its slot during TERM
+grace without blocking other free slots. Posting the DM does not prove
+receipt; delivery is not retried on an ambiguous POST. Model completion
+is not part of bring-up. A missing worker fails the run, with its ID in the log.
+`PBENCH_WAKE_STAGGER_S` sets the constant interval at the low-level runner.
+The previous fast-phase, switch-point, and settle settings no longer apply.
+Later workers still get less time. The ramp can overrun the budget and is
+followed by a minimum 60-second wait. Deadline reminders start
 after the ramp and can be skipped when their target time has passed.
 
 The team idle watchdog nudges workers after 600 seconds of inactivity, checked
