@@ -14,8 +14,10 @@ import sys
 
 if __package__:
     from . import team_config, worker_runtimes
+    from .pbench_task import PORT_BLOCK_SIZE, profile_names
 else:
     import team_config, worker_runtimes
+    from pbench_task import PORT_BLOCK_SIZE, profile_names
 
 SOURCE = Path(__file__).resolve().parents[1]
 CODE_ROOT = SOURCE.parent
@@ -86,7 +88,7 @@ def network_slot(root):
             raise ValueError("all launch network slots are in use")
     with lease:
         # Each slot has its own port block and private /16 for the task subnets.
-        yield 35000 + n * 256, 80 + n
+        yield 35000 + n * PORT_BLOCK_SIZE, 80 + n
 
 
 def machine_env(infra, helpers, requirements):
@@ -176,9 +178,8 @@ def pin_profile_images(ef, params, team, pin):
     return records
 
 
-def render(task, expected, options, env, live_helpers=None):
-    short = re.sub(r"[^a-z0-9-]", "", task.split("__", 1)[-1].split(".", 1)[0])
-    profile = f"pbench-single-node-{short}-{options['PROFILE_SUFFIX']}"
+def render(task, names, expected, options, env, live_helpers=None):
+    profile = names.name
     profiles, generated = Path(options["ENV_DIR"]), Path(options["PBENCH_COMPOSE_DIR"])
     ef = profiles / (".env." + profile)
     params = dict(line.split("=", 1) for line in ef.read_text().splitlines() if line and not line.startswith("#"))
@@ -206,7 +207,7 @@ def render(task, expected, options, env, live_helpers=None):
     result = subprocess.run([
         "docker", "compose", "-f", str(base),
         "-f", str(generated / "pbench-overlay.yml"), "-f", str(generated / "machine-overlay.yml"),
-        "--project-directory", str(SOURCE / "docker"), "--project-name", f"omcgitea-{profile}",
+        "--project-directory", str(SOURCE / "docker"), "--project-name", names.project,
         "--env-file", str(ef), "config", "--format", "json",
     ], env=env | {"DOCKER_HOST": "unix:///nonexistent/agensh-prepare-only.sock"}, check=True, stdout=subprocess.PIPE)
     config = json.loads(result.stdout)
@@ -351,15 +352,16 @@ def main():
         stores, scopes, runtimes = {}, [], {}
         ports, networks, images = set(), set(), set()
         for task in args.task:
+            names = profile_names(task, options['PROFILE_SUFFIX'])
             render_env = prepare
             if profiler_program is not None:
                 store = trajectory_root / f'{task}.single-node.{rid}' / 'profiler'
                 stores[task] = str(store)
-                spec, worker_scopes = prepare_worker_paths(launch, task, options['PROFILE_SUFFIX'],
+                spec, worker_scopes = prepare_worker_paths(launch, task, names.project,
                                                          resolved['workers'], store, profiler_program, SOURCE)
                 scopes.extend(worker_scopes)
                 render_env = prepare | {'AGENSH_PROFILE_SPEC': json.dumps(spec)}
-            ps, ns, ims, runtime = render(task, resolved, options, render_env, None if args.prepare_only else helpers)
+            ps, ns, ims, runtime = render(task, names, resolved, options, render_env, None if args.prepare_only else helpers)
             if runtime is not None:
                 runtimes[task] = runtime
             if ports & ps or any(a.overlaps(b) for a in ns for b in networks):

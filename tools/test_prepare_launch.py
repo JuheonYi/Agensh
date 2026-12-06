@@ -37,7 +37,7 @@ class LaunchTest(unittest.TestCase):
         self.root = Path(tmp.name) / "checkouts"
         self.storage = Path(tmp.name) / "disk" / "alternative-store"
         for name in (
-            "Agensh/scripts/launch_single_node.sh", "Agensh/tools/prepare_launch.py",
+            "Agensh/scripts/launch_single_node.sh", "Agensh/tools/prepare_launch.py", "Agensh/tools/pbench_task.py",
             "Agensh/config/teams/mixed-runtimes/config.json", "Agensh/tools/worker_runtimes.py",
             "Agensh/tools/worker_profiling.py", "Agensh/agent/profiling.py",
             "Agensh/scripts/pbench_gen_env.sh", "Agensh/Makefile",
@@ -62,26 +62,59 @@ cd "$AGENSH_SOURCE_ROOT" || exit 92
 exec env HOME="$infra/home" DATA_ROOT="$infra/state" TRAJ_ROOT="${infra%/*}/runs/trajectories" AGENSH_STORAGE_ROOT="${infra%/*}" "$@"
 ''')
         helper.chmod(0o700)
-        registry = self.root / "ProgramBench/src/programbench/data/tasks" / TASK
-        registry.mkdir(parents=True)
-        (registry / "task.yaml").touch()
-        (registry / "tests.json").write_text('{"branches":{"suite":{"ignored":false}}}')
-        blobs = self.storage / "datasets" / TASK / "tests"
-        blobs.mkdir(parents=True)
-        (blobs / "suite.tar.gz").touch()
+        self.add_task(TASK)
         self.wrapper = self.infra / "bin/in-env"
         self.wrapper.write_text("#!/bin/sh\nexit 90\n")
         self.wrapper.chmod(0o700)
 
-    def invoke(self, *args, team_config=DEFAULT_TEAM, token=True, extra_env=None, cwd=None):
+    def add_task(self, task):
+        registry = self.root / "ProgramBench/src/programbench/data/tasks" / task
+        registry.mkdir(parents=True)
+        (registry / "task.yaml").touch()
+        (registry / "tests.json").write_text('{"branches":{"suite":{"ignored":false}}}')
+        blobs = self.storage / "datasets" / task / "tests"
+        blobs.mkdir(parents=True)
+        (blobs / "suite.tar.gz").touch()
+
+    def invoke(self, *args, task=TASK, team_config=DEFAULT_TEAM, token=True, extra_env=None, cwd=None):
         env = {"PATH": os.environ["PATH"]}
         if token:
             env["LLM_UPSTREAM_TOKEN"] = "local-fixture-test-token"
         env.update(extra_env or {})
         team_args = [] if team_config is None else ["--team-config", str(team_config)]
-        return subprocess.run([str(self.root / "Agensh/scripts/launch_single_node.sh"), *team_args, "--task", TASK,
+        return subprocess.run([str(self.root / "Agensh/scripts/launch_single_node.sh"), *team_args, "--task", task,
                                "--minutes", "90", "--storage-root", str(self.storage), *args],
                               cwd=cwd or self.root / "Agensh", env=env, text=True, capture_output=True)
+
+    def test_unlisted_same_repo_names_select_distinct_workers_and_profiles(self):
+        from pbench_task import profile_names
+        tasks = ["astaxie__bat.17d1080", "sharkdp__bat.f822bd0"]
+        keys = ["bat-db05285a11720ce8", "bat-d3d997bc1802ea3e"]
+        for task in tasks:
+            self.add_task(task)
+        team = self.root / "hybrid.json"
+        team.write_text(json.dumps({"agents": [{"model": "gpt-6-luna"},
+                                               {"model": "gpt-6-luna", "runtime": "codex", "route": "ghc"}]}))
+        res = self.invoke("--task", tasks[1], "--prepare-only", task=tasks[0], team_config=team)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        launch = Path(res.stdout.splitlines()[0].removeprefix("Launch: "))
+        meta = json.loads((launch / "launch.json").read_text())
+        self.assertEqual(meta["tasks"], tasks)
+        for i, (task, key) in enumerate(zip(tasks, keys)):
+            profile = profile_names(task, meta["profile_suffix"]).name
+            ef = (launch / "profiles" / (".env." + profile)).read_text().splitlines()
+            self.assertIn(f"AGENT_IMAGE=omcgitea-agent-{key}:test", ef)
+            self.assertIn(f"AGENT_IMAGE_CODEX=omcgitea-agent-{key}:test-codex", ef)
+            self.assertIn(f"EDGE_HTTP_PORT={35000 + 10*i}", ef)
+        self.assertEqual(len(meta["networks"]), 6)
+
+    def test_task_overflow_does_not_spill_into_another_launch(self):
+        extra = [f"org__task{i}.badcafe" for i in range(26)]
+        for task in extra:
+            self.add_task(task)
+        res = self.invoke("--prepare-only", *(v for task in extra for v in ("--task", task)))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("too many tasks for one launch port block", res.stderr)
 
     def test_launcher_help_without_machine_configuration(self):
         (self.infra / "bin/workspace-env").unlink()
@@ -443,7 +476,7 @@ case "$1:$2:$3" in
   docker:image:inspect)
     case "$5:$6" in
       *Config.Labels*) echo '{"io.agensh.codex.cli-version":"0.172.0","io.agensh.codex.acp-version":"2.12.1"}';;
-      *:omcgitea-agent-pandoc:test-codex) printf 'sha256:%064d\\n' 2;;
+      *:omcgitea-agent-pandoc-0bd6eff649e67188:test-codex) printf 'sha256:%064d\\n' 2;;
       *) printf 'sha256:%064d\\n' 1;;
     esac;;
   docker:run:*) case "$*" in *copilot-wrapped*) echo 'GitHub Copilot CLI 1.0.116-5.';;
@@ -495,7 +528,7 @@ esac
         )
         self.assertEqual(
             json.loads((dest / "launch.json").read_text())["codex_images"][
-                "omcgitea-agent-pandoc:test-codex"
+                "omcgitea-agent-pandoc-0bd6eff649e67188:test-codex"
             ]["image_id"],
             b,
         )
@@ -517,7 +550,7 @@ esac
         trajectory_root = self.storage / "runs/archived/example"
         runtime, = trajectory_root.glob("*/worker-runtime.json")
         self.assertEqual(json.loads(runtime.read_text()), {
-            "image": "omcgitea-agent-pandoc:test", "image_id": "sha256:" + "0"*64,
+            "image": "omcgitea-agent-pandoc-0bd6eff649e67188:test", "image_id": "sha256:" + "0"*64,
             "copilot_cli_version": "1.0.116-5"})
         dest = Path(result.stdout.splitlines()[0].removeprefix("Launch: "))
         self.assertEqual(runtime.parent.name, f"{TASK}.single-node.{dest.name}")

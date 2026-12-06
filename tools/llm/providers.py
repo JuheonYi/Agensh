@@ -14,6 +14,7 @@ ENDPOINTS = {
     },
 }
 MODELS = {
+    "gpt-6-luna": {"reasoning_effort": "low", "max_prompt_tokens": 272000},
     "gpt-6.1-sol": {"reasoning_effort": "high", "max_prompt_tokens": 272000},
     "gpt-5.6-sol": {"reasoning_effort": "high", "max_prompt_tokens": 272000},
     "gpt-5.6-luna": {"reasoning_effort": "high", "max_prompt_tokens": 272000},

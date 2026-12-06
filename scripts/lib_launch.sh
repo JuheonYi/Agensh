@@ -14,8 +14,7 @@ TRAJ_ROOT="${TRAJ_ROOT:-$HOME/pbench-trajectories}"
 DRIVER_LOG="$PBENCH_OUTPUT_DIR/$MODE.driver.log"
 
 log() { echo "[$MODE $(date -u +%H:%M:%S)] $*" | tee -a "$DRIVER_LOG"; }
-short() { local t="${1#*__}"; echo "${t%%.*}" | tr -cd 'a-z0-9-'; }
-task_profile() { echo "pbench-$MODE-$(short "$1")${PROFILE_SUFFIX:+-$PROFILE_SUFFIX}"; }
+task_profile() { python3 -B "$ROOT/tools/pbench_task.py" "$1" --profile-suffix "$PROFILE_SUFFIX"; }
 
 scrub_shadowed_env() {
     # Compose prefers exported shell values over --env-file, so remove conflicts.

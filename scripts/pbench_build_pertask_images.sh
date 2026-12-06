@@ -33,13 +33,12 @@ sudo docker image inspect omcgitea-agent-base:pbench >/dev/null 2>&1 \
     || { log "FATAL: omcgitea-agent-base:pbench missing (source of gitea-mcp)"; fail=1; }
 [ "$fail" = 0 ] || exit 1
 
-short() { t="${1#*__}"; echo "${t%%.*}" | tr -cd 'a-z0-9-'; }
-
 build_one() {
-    local t="$1"
+    local t="$1" key
+    key="$(python3 -B "$ROOT/tools/pbench_task.py" "$t")" || return 1
     local base="programbench/${t/__/_1776_}:task_cleanroom_v6"
-    local name="omcgitea-agent-$(short "$t"):$TAG"
-    local lg="$LOGDIR/$(short "$t").log"
+    local name="omcgitea-agent-$key:$TAG"
+    local lg="$LOGDIR/$key.log"
     local checks
     if sudo docker build -f agent/Dockerfile \
          --build-arg TASK_IMAGE="$base" "${copilot_args[@]}" -t "$name" . >"$lg" 2>&1 &&

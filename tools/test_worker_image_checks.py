@@ -11,6 +11,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from pbench_task import task_key
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,7 +48,7 @@ class WorkerBuildChecks(unittest.TestCase):
             if sys.argv[1:3] in (['docker', 'image'], ['docker', 'build']):
                 sys.exit(0)
             assert sys.argv[1:3] == ['docker', 'run']
-            if int(os.environ['FAKE_RUN_RC']) and 'bad-task:' in ' '.join(sys.argv):
+            if int(os.environ['FAKE_RUN_RC']) and 'omcgitea-agent-bad-task-' in ' '.join(sys.argv):
                 sys.exit(int(os.environ['FAKE_RUN_RC']))
             d = Path(os.environ['FIXTURE'])
             command = sys.argv[-1].replace('/opt/omcgitea/config/mcp.json.tmpl', str(d/'mcp.json'))
@@ -74,7 +75,8 @@ class WorkerBuildChecks(unittest.TestCase):
                 ({"copilot": False}, ('FAIL', 'FAIL'))]:
             with self.subTest(args=args), tempfile.TemporaryDirectory() as tmp:
                 code, rows = self.build(Path(tmp), **args)
-                self.assertEqual((rows['omcgitea-agent-bad-task'], rows['omcgitea-agent-good-task']), expected)
+                self.assertEqual(tuple(rows['omcgitea-agent-' + task_key(t)]
+                                       for t in ('org__bad-task.a', 'org__good-task.b')), expected)
                 self.assertEqual(code == 0, 'FAIL' not in expected)
 
 

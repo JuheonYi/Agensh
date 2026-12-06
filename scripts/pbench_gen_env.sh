@@ -21,25 +21,6 @@ fi
 WORKERS="${WORKERS:-8}"
 TASKS="${TASKS:-jgm__pandoc.5caad90}"
 
-# Stable task positions determine port and subnet offsets across invocations.
-TASK_TABLE=(
-    ffmpeg__ffmpeg.360a402 universal-ctags__ctags.243595e typst__typst.88356d0
-    php__php-src.c891263 gromacs__gromacs.665ea4c jgm__pandoc.5caad90
-    bellard__quickjs.d7ae12a danmar__cppcheck.0a5b103 alecthomas__chroma.8d04def
-    ast-grep__ast-grep.dde0fe0 duckdb__duckdb.bdb65ec johnkerl__miller.8d85b46
-    nukesor__pueue.8b9d6fe osgeo__gdal.0847f12 osgeo__proj.75d455c
-    samtools__samtools.aa823b5 stathissideris__ditaa.f2286c4 tinycc__tinycc.9b8765d
-    tstack__lnav.ee34494 doxygen__doxygen.966d98e
-)
-task_index() {
-    local i
-    for i in "${!TASK_TABLE[@]}"; do [ "${TASK_TABLE[$i]}" = "$1" ] && { echo "$i"; return 0; }; done
-    return 1
-}
-for task in $TASKS; do
-    task_index "$task" >/dev/null || { echo "FATAL: unknown task $task (not in TASK_TABLE)" >&2; exit 2; }
-done
-
 creds="$HOME/.pbench-upstream.env"
 cred() { [ -r "$creds" ] && awk -F= -v k="$1" '$1==k{print substr($0, length(k) + 2); exit}' "$creds"; }
 needs_upstream=1
@@ -57,23 +38,23 @@ fi
 export REASONING_EFFORT="${REASONING_EFFORT:-high}"
 
 mkdir -p "$ENV_DIR"
+idx=0
 for task in $TASKS; do
-    t="${task#*__}"; short="$(echo "${t%%.*}" | tr -cd 'a-z0-9-')"
-    out="$ENV_DIR/.env.pbench-$MODE-$short${PROFILE_SUFFIX:+-$PROFILE_SUFFIX}"
-    # Size subnets for agent/router pairs and atomically publish a mode-600 file.
-    python3 - "$out" "$MODE" "$short" "$(task_index "$task")" "$PORT_BASE" "$SUBNET_OCTET" \
-              "$WORKERS" "$ROOT" <<'PY' || { echo "FATAL: generating $out failed" >&2; exit 1; }
+    # The index is local to this launch's leased network block, never a task ID.
+    python3 -B - "$ENV_DIR" "$task" "$idx" "$PORT_BASE" "$SUBNET_OCTET" \
+              "$WORKERS" "$ROOT" <<'PY' || { echo "FATAL: generating profile for $task failed" >&2; exit 1; }
 import os, re, secrets, string, sys
 import pwd
 from pathlib import Path
-out, mode, short, idx, port_base, octet, workers, root = sys.argv[1:]
+env_dir, task, idx, port_base, octet, workers, root = sys.argv[1:]
 idx, port_base, workers = int(idx), int(port_base), int(workers)
-profile = f"pbench-{mode}-{short}"
-suffix = os.environ.get("PROFILE_SUFFIX", "")
-if suffix:
-    profile += f"-{suffix}"
 sys.path.insert(0, str(Path(root) / "tools"))
+from pbench_task import PORT_BLOCK_SIZE, profile_names, task_key
 from worker_runtimes import route_requirements, image_key, image_tags
+profile = profile_names(task, os.environ.get("PROFILE_SUFFIX", "")).name
+out = str(Path(env_dir) / (".env." + profile))
+if idx * 10 + 2 >= PORT_BLOCK_SIZE:
+    sys.exit("FATAL: too many tasks for one launch port block; split the tasks across launches")
 team = team_snapshot = None
 if os.environ.get("AGENT_CONFIG"):
     from team_config import fingerprint, load, write_snapshot
@@ -108,7 +89,7 @@ def password(key, n):
         return old[key]
     return "".join(secrets.choice(alnum) for _ in range(n))
 
-base_image = f"omcgitea-agent-{short}:{os.environ.get('AGENT_IMAGE_TAG') or 'pbench'}"
+base_image = f"omcgitea-agent-{task_key(task)}:{os.environ.get('AGENT_IMAGE_TAG') or 'pbench'}"
 keys = [
     ("ORG_NAME", "pbench"),
     ("PROFILE", profile),
@@ -177,4 +158,5 @@ os.chmod(tmp, 0o600)
 os.replace(tmp, out)
 print(f"wrote {out}")
 PY
+    idx=$((idx + 1))
 done

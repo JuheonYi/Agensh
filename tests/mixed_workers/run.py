@@ -15,6 +15,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import prepare_launch
+from pbench_task import profile_names, task_key
 import team_config
 import worker_profiling
 
@@ -24,10 +25,12 @@ def main(storage, copilot_ref, codex_ref, bundle=None):
     model = "gpt-6.1-sol"
     helpers = ROOT / "docker/worktree-helpers"
     stamp = uuid4().hex[:16]
-    project = "pincheck-" + stamp
+    suffix = "pincheck-" + stamp
+    names = profile_names(task, suffix)
+    project = names.project
     check_root = storage / ".infra/tmp" if bundle else ROOT / ".runtime-check"
     check_root.mkdir(exist_ok=True)
-    tmp = Path(tempfile.mkdtemp(prefix=project + ".", dir=check_root))
+    tmp = Path(tempfile.mkdtemp(prefix=suffix + ".", dir=check_root))
     lifetime = ExitStack()
     states = [f"{project}_state{i}" for i in (1, 2)]
     env = dict(
@@ -50,7 +53,7 @@ def main(storage, copilot_ref, codex_ref, bundle=None):
         return cmd("docker", *args, **kw)
 
     assert docker("info", "--format", "{{.DockerRootDir}}") == str(storage / ".infra/docker")
-    tmp_tag = "omcgitea-agent-pandoc:" + project
+    tmp_tag = f"omcgitea-agent-{task_key(task)}:{suffix}"
     aliases = [tmp_tag, tmp_tag + "-codex"]
     # Explicit test inputs. A missing deployment tag is never substituted by the real launcher.
     ids = [docker("image", "inspect", "--format", "{{.Id}}", ref) for ref in (copilot_ref, codex_ref)]
@@ -71,12 +74,12 @@ def main(storage, copilot_ref, codex_ref, bundle=None):
         gen.mkdir()
         envdir = tmp / "profiles"
         options = dict(
-            PROFILE_SUFFIX=project,
+            PROFILE_SUFFIX=suffix,
             ENV_DIR=str(envdir),
             PBENCH_COMPOSE_DIR=str(gen),
             TASKS=task,
             AGENT_CONFIG=str(team),
-            AGENT_IMAGE_TAG=project,
+            AGENT_IMAGE_TAG=suffix,
             LLM_UPSTREAM="http://offline.invalid",
             LLM_UPSTREAM_TOKEN="fixture-only",
             PBENCH_AGENT_BASE_URL="http://egress-proxy:4180/v1",
@@ -86,8 +89,7 @@ def main(storage, copilot_ref, codex_ref, bundle=None):
             store = tmp / "profiler"
             store.mkdir()
             spec, scopes = worker_profiling.prepare_worker_paths(tmp, task, project, expected["workers"], store, bundle, ROOT)
-            for i, scope in enumerate(scopes):
-                scope["project"] = project  # This smoke runs its own isolated Compose project.
+            for i in range(len(scopes)):
                 state = tmp / "data-root/agents" / expected["workers"][i]["agent"]
                 state.mkdir(parents=True)
                 states[i] = str(state)
@@ -104,7 +106,7 @@ def main(storage, copilot_ref, codex_ref, bundle=None):
         else:
             raise AssertionError("missing runtime image did not fail before the probe")
         assert not docker("image", "ls", "-q", "--filter", "reference=" + missing)
-        _, _, _, records = prepare_launch.render(task, expected, options, env, live_helpers=helpers)
+        _, _, _, records = prepare_launch.render(task, names, expected, options, env, live_helpers=helpers)
         assert [records[k]["image_id"] for k in ("copilot", "codex")] == ids
         # Both published test tags now resolve to the WRONG images. Never touch the real tags.
         for a, b in zip(aliases, reversed(ids)):
@@ -216,6 +218,10 @@ def main(storage, copilot_ref, codex_ref, bundle=None):
             docker(*compose, "up", "-d", "--no-build", "--pull", "never", "--no-deps", name)
             cid = docker(*compose, "ps", "-q", name)
             assert docker("inspect", "--format", "{{.Image}}", cid) == image_id
+            if bundle:
+                labels = json.loads(docker("inspect", "--format", "{{json .Config.Labels}}", cid))
+                assert (labels["com.docker.compose.project"], labels["com.docker.compose.service"]) == (
+                    scopes[i-1]["project"], scopes[i-1]["service"])
         router = actual["mini-router-worker1"]["image"]
 
         def drive(i):

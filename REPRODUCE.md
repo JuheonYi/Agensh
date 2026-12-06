@@ -270,9 +270,19 @@ inference to catch access and disk-space failures early.
 
 ## Configure the experiment
 
-Choose one or more supported task IDs from `TASK_TABLE` in
-[the profile generator](scripts/pbench_gen_env.sh). Set `TASKS` explicitly:
-the generator, image builder and launcher have different built-in task lists.
+Pass full instance IDs from the ProgramBench task registry. There is no
+Agensh task allowlist. Use the full ID for test blobs, cleanrooms, submissions
+and evaluation. The worker image and Compose profile instead use a short key
+derived from the full ID (including owner and revision); print it with
+`python3 tools/pbench_task.py jgm__pandoc.5caad90`. Old worker tags are not
+silently substituted. A verified existing image can be tagged with its new
+name without rebuilding or replacing the original.
+
+Set `TASKS` explicitly for low-level scripts; their defaults are examples.
+Within a managed launch, task order selects offsets inside its leased network
+block. To run many tasks, split them across launches if the block is full.
+When using the profile generator directly for independent concurrent runs,
+supply disjoint `PORT_BASE` and `SUBNET_OCTET` ranges yourself.
 
 Single-task example:
 

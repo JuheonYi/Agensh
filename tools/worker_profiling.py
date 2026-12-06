@@ -4,7 +4,6 @@ from collections import Counter
 import contextlib
 import sys
 import select
-import re
 import hashlib
 import fcntl
 import json
@@ -216,9 +215,7 @@ def report_measurements(stores, expected, experiment_rc, manager_rc, binary):
     return reports
 
 
-def prepare_worker_paths(launch, task, suffix, workers, store, program, source):
-    short = re.sub(r"[^a-z0-9-]", "", task.split("__", 1)[-1].split(".", 1)[0])
-    project = f"omcgitea-pbench-single-node-{short}-{suffix}"
+def prepare_worker_paths(launch, task, project, workers, store, program, source):
     controls = launch / "profiler-control" / task
     endpoints = launch / "observer" / task
     scopes = []

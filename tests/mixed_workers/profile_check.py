@@ -35,7 +35,13 @@ def verify(tmp, task, bundle, manager_rc, workers):
                     assert [calls.get(r['segment']) for r in refs] == [2, 1], (provider, calls)
                     worker['completed_llm_calls'] = sum(calls.values())
                     if provider == 'codex':
-                        rows = db.execute("""select distinct json_extract(envelope,'$.data."conversation.id"')
-                                             from event_records where json_extract(envelope,'$.source')='otlp'""")
-                        assert {row[0] for row in rows} == {worker['session']}
+                        # Fresh registrations use native hooks, not an OTLP exporter.
+                        # Both turns and the resumed turn must belong to this recording.
+                        hooks = db.execute("""select json_extract(envelope,'$.session'),
+                            json_extract(envelope,'$.segment'), json_extract(envelope,'$.llm.phase'), count(*)
+                            from event_records where json_extract(envelope,'$.source')='codex:native-hook'
+                            and json_extract(envelope,'$.llm.phase') in ('start','end') group by 1,2,3""")
+                        assert set(hooks) == {(r['session'], r['segment'], phase, n)
+                                             for r, n in zip(refs, (2, 1), strict=True)
+                                             for phase in ('start', 'end')}
     assert not dbs

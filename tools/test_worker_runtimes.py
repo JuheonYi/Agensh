@@ -216,7 +216,7 @@ def test_codex_image_build_arguments(tmp_path, overrides):
     args = [argv[i+1] for i,v in enumerate(argv) if v=='--build-arg']
     assert set(args) == {'TASK_IMAGE=programbench/jgm_1776_pandoc.5caad90:task_cleanroom_v6',
                          *(f'{k}={v}' for k,v in overrides.items())}
-    assert argv[argv.index('-t') + 1] == 'omcgitea-agent-pandoc:test-codex'
+    assert argv[argv.index('-t') + 1] == 'omcgitea-agent-pandoc-0bd6eff649e67188:test-codex'
 
 
 def test_live_versions_verified_against_image_id(monkeypatch):
