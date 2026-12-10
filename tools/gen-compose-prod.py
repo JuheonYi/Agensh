@@ -5,6 +5,7 @@
 import os
 import hashlib
 import json
+from pathlib import Path
 
 from team_config import read_snapshot
 from worker_runtimes import ROUTE_SERVICES, engine, compose_image_ref, route_requirements, route_url, selection
@@ -474,10 +475,18 @@ def build():
     members = ",\n".join(f'          "${{ORG_NAME}}-{s}"' for s in ALL_AGENTS)
     out.append(INFRA.replace("{AGENTS_CSV}", agents_csv)
                .replace("{BOARD_MEMBERS}", members))
+    plan_path = os.environ.get("AGENSH_TOPOLOGY_PLAN")
+    topology = json.loads(Path(plan_path).read_text()) if plan_path else None
     for index, short in enumerate(ALL_AGENTS):
         block = AGENT_BLOCK.replace("__SHORT__", short)
         if TEAM:
             worker = TEAM["workers"][index]
+            if topology:
+                role = topology["roles"][worker["agent"]]
+                if role != "peer":
+                    source = topology["prompts"][role]["path"]
+                    block = block.replace("../prompts/agents.txt:/opt/omcgitea/prompts/agents.md:ro",
+                                          json.dumps(f"{source}:/opt/omcgitea/prompts/agents.md:ro"))
             kind, route = selection(worker)
             if kind == "copilot":
                 environment, service = team_overrides(worker)

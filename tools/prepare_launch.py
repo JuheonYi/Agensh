@@ -13,10 +13,10 @@ import subprocess
 import sys
 
 if __package__:
-    from . import team_config, worker_runtimes
+    from . import team_config, topologies, worker_runtimes
     from .pbench_task import PORT_BLOCK_SIZE, profile_names
 else:
-    import team_config, worker_runtimes
+    import team_config, topologies, worker_runtimes
     from pbench_task import PORT_BLOCK_SIZE, profile_names
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -32,6 +32,8 @@ def cli():
     p.add_argument("--helper-dir", type=Path, help="Trusted directory containing workspace-env and in-env (default: STORAGE/.infra/bin)")
     p.add_argument("--team-config", required=True, action="append", type=Path, metavar="PATH",
                    help="One team JSON file (relative to the caller's directory or absolute)")
+    p.add_argument("--topology", choices=topologies.TOPOLOGIES, default="self-organized",
+                   help="Team role assignment (default: self-organized)")
     p.add_argument("--task", required=True, action="append", help="ProgramBench instance ID (repeatable)")
     p.add_argument("--minutes", required=True, type=int, help="Inference budget per task")
     p.add_argument("--profile", action="store_true", help="Record the workers of each task in its trajectory/profiler directory")
@@ -186,6 +188,8 @@ def render(task, names, expected, options, env, live_helpers=None):
     runtime = None
     if team_config.read_snapshot(params["AGENT_TEAM_SNAPSHOT"]) != expected:
         raise ValueError(f"team snapshot mismatch: {profile}")
+    topology_path = options.get("AGENSH_TOPOLOGY_PLAN")
+    topology = json.loads(Path(topology_path).read_text()) if topology_path else None
     if live_helpers is not None:
         runtime = pin_profile_images(ef, params, expected,
                                      lambda tag, kind: pin_worker_image(tag, env, live_helpers, kind))
@@ -222,6 +226,12 @@ def render(task, names, expected, options, env, live_helpers=None):
         raise ValueError(f"bootstrap roster mismatch: {profile}")
     for i, w in enumerate(expected["workers"], 1):
         agent = workers[f"agent-worker{i}"]
+        if topology:
+            prompt = topology["prompts"][topology["roles"][w["agent"]]]
+            mounts = [v for v in agent["volumes"] if v["target"] == topologies.AGENT_PROMPT]
+            if (len(mounts) != 1 or mounts[0]["type"] != "bind" or not mounts[0].get("read_only")
+                    or mounts[0]["source"] != prompt["path"]):
+                raise ValueError(f"role prompt mount mismatch: {w['agent']}")
         kind, route = worker_runtimes.selection(w)
         values = agent["environment"]
         model_key = "ANTHROPIC_MODEL" if kind == "copilot" else "WORKER_MODEL"
@@ -245,6 +255,15 @@ def render(task, names, expected, options, env, live_helpers=None):
     # run time. Seal the validated inputs rather than freezing /dev/null or an empty clock.
     inputs = [base, generated / "pbench-overlay.yml",
               generated / "machine-overlay.yml", services, ef, Path(params["AGENT_TEAM_SNAPSHOT"])]
+    if topology:
+        inputs.append(Path(topology_path))
+        for prompt in topology["prompts"].values():
+            path = Path(prompt["path"])
+            if hashlib.sha256(path.read_bytes()).hexdigest() != prompt["sha256"]:
+                raise ValueError(f"role prompt content mismatch: {path}")
+            # Only launch-owned prompt files are frozen; the peer template lives in the checkout.
+            if path.is_relative_to(Path(topology_path).parent):
+                inputs.append(path)
     (generated / f"{profile}.sha256").write_text("".join(
         f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {os.path.relpath(p, generated)}\n" for p in inputs
     ))
@@ -333,10 +352,12 @@ def main():
     root.mkdir(exist_ok=True)
     launch = root / rid
     launch.mkdir()  # Never reuse an old profile, even on a run-ID collision.
+    topology_path = topologies.prepare(args.topology, [w["agent"] for w in resolved["workers"]], launch)
     print(f"Launch: {launch}", flush=True)
     with network_slot(root) as (base_port, octet):
         options = {
             "AGENT_CONFIG": str(team), "RUN_ID": rid, "HOURS": str(args.minutes / 60),
+            "AGENSH_TOPOLOGY_PLAN": str(topology_path),
             "TRAJ_ROOT": str(trajectory_root),
             "TASKS": " ".join(args.task), "PROFILE_SUFFIX": "r-" + hashlib.sha256(rid.encode()).hexdigest()[:16],
             "PORT_BASE": str(base_port), "SUBNET_OCTET": str(octet),
@@ -373,7 +394,7 @@ def main():
                         for kinds in runtimes.values() if (c := kinds.get('codex'))}
         provenance = {"run_id": rid, "tasks": args.task, "minutes": args.minutes, "storage_root": str(storage)}
         (launch / "launch.json").write_text(json.dumps({
-            **provenance, "team": team_label,
+            **provenance, "team": team_label, "topology": args.topology,
             **({"trajectory_dir": str(trajectory_root)} if args.trajectory_dir is not None else {}),
             **({"codex_images": codex_images} if codex_images else {}),
             **({"profiler": stores} if args.profile else {}),
@@ -393,6 +414,7 @@ def main():
             }
             trajectory = trajectory_root / f'{task}.single-node.{rid}'
             trajectory.mkdir(mode=0o700, parents=True, exist_ok=False)
+            shutil.copyfile(topology_path, trajectory / "topology.json")
             if task in stores:
                 Path(stores[task]).mkdir(mode=0o700)
             if args.trajectory_dir is not None:

@@ -224,18 +224,18 @@ for task in $TASKS; do
 done
 
 first_p="$(task_profile "${TASKS%% *}")"
-PSRC="$ROOT/prompts/agents.txt"
-want=$(wc -c < "$PSRC" 2>/dev/null)
 img="$(pv "$first_p" AGENT_IMAGE 2>/dev/null)"
-got=$(sudo docker run --rm --network none -v "$PSRC:/opt/omcgitea/prompts/agents.md:ro" \
-      --entrypoint sh "$img" -c \
-      "wc -c < /opt/omcgitea/prompts/agents.md" 2>/dev/null | tr -d ' ')
-if [ -n "$want" ] && [ "$got" = "$want" ]; then
-    log "prompt OK: prompts/agents.txt = $want bytes (host file reaches the container)"
-else
-    log "FATAL: prompts/agents.txt reads '$got' bytes in-container, host has $want -- the mount is not effective"
-    fail=1
+prompt_files="$ROOT/prompts/agents.txt"
+if [ -n "${AGENSH_TOPOLOGY_PLAN:-}" ]; then
+    prompt_files=$(jq -er '.prompts[].path' "$AGENSH_TOPOLOGY_PLAN") || exit 1
 fi
+while IFS= read -r src; do
+    want=$(sha256sum < "$src") && got=$(sudo docker run --rm --network none \
+        -v "$src:/opt/omcgitea/prompts/agents.md:ro" --entrypoint sh "$img" \
+        -c 'sha256sum < /opt/omcgitea/prompts/agents.md') && [ "$got" = "$want" ] \
+        && log "prompt OK: $src (${want%% *})" \
+        || { log "FATAL: missing, unreadable or incorrect mounted prompt: $src"; fail=1; }
+done <<< "$prompt_files"
 
 for task in $TASKS; do
     p="$(task_profile "$task")"; ef="$ENV_DIR/.env.$p"

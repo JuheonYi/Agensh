@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor
 import json
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -17,6 +18,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import prepare_launch
 from pbench_task import profile_names, task_key
 import team_config
+import topologies
 import worker_profiling
 
 
@@ -74,6 +76,7 @@ def main(storage, copilot_ref, codex_ref, bundle=None):
         gen.mkdir()
         envdir = tmp / "profiles"
         options = dict(
+            AGENSH_TOPOLOGY_PLAN=str(topologies.prepare("centralized", [w["agent"] for w in expected["workers"]], tmp)),
             PROFILE_SUFFIX=suffix,
             ENV_DIR=str(envdir),
             PBENCH_COMPOSE_DIR=str(gen),
@@ -199,6 +202,8 @@ def main(storage, copilot_ref, codex_ref, bundle=None):
                     f"{ROOT}/agent/archive.py:/opt/omcgitea/archive.py:ro",
                 ],
             }
+            services[name]["volumes"].extend(v for v in service["volumes"]
+                                             if v["target"].startswith("/opt/omcgitea/prompts/"))
             if bundle:
                 targets = {"/opt/agensh-profiler", "/opt/omcgitea/profiling.py", "/run/profiler-io", "/profiler", "/opt/profiler-home"}
                 mounts = [v for v in service["volumes"] if v["target"] in targets]
@@ -254,6 +259,12 @@ def main(storage, copilot_ref, codex_ref, bundle=None):
             )
             ledger = docker(*compose, "exec", "-T", name, "cat", "/work/tool.ledger").splitlines()
             assert ledger == ["board_write"], (kind, ledger)
+            service = actual[name]
+            sources = {v["target"]: Path(v["source"]) for v in service["volumes"]}
+            brief = sources["/opt/omcgitea/prompts/pbench-brief.md"].read_text().rstrip("\n")
+            rendered = subprocess.check_output("envsubst", input=sources[topologies.AGENT_PROMPT].read_bytes(),
+                                               env=service["environment"] | {"PATH": env["PATH"], "PBENCH_BRIEF": brief})
+            assert docker(*compose, "exec", "-T", name, "sha256sum", "/work/AGENTS.md").split()[0] == hashlib.sha256(rendered).hexdigest()
             return summary | {"image_id": ids[i - 1], "executed_tools": ledger}
 
         with ThreadPoolExecutor(2) as pool:

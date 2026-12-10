@@ -76,6 +76,12 @@ Pass exactly one JSON file per launch. Relative paths start at the caller's
 working directory; directories are not searched. For an older preset, replace
 `--team sol1-luna15` with `--team-config config/teams/sol1-luna15/config.json`.
 Moving an unchanged definition does not change its resolved workers or hash.
+`--topology self-organized` (the default) uses the original peer prompt unchanged.
+`--topology centralized` designates worker1 as coordinator and the remaining workers
+as assignees (minimum two agents); only the role sentences differ. Tools, merge
+permissions and all runner messages stay the same. `topology.json` records roles
+and prompt hashes alongside the launch and trajectory. The 1+15 comparison team
+is `config/teams/sol61-1-luna6-15/config.json`.
 The task trajectory still archives `team_config.json` with the parsed input
 under `input` and the expanded worker assignments under `workers`.
 

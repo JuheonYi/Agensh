@@ -1,5 +1,6 @@
 """Offline CLI integration: real generators/Compose, fake credentials, no engine or models."""
 import concurrent.futures
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -42,11 +43,13 @@ class LaunchTest(unittest.TestCase):
             "Agensh/tools/worker_profiling.py", "Agensh/agent/profiling.py",
             "Agensh/scripts/pbench_gen_env.sh", "Agensh/Makefile",
             "Agensh/tools/gen-compose-prod.py", "Agensh/tools/team_config.py", "Agensh/tools/llm/providers.py",
+            "Agensh/tools/topologies.py",
             "Agensh/docker/docker-compose.pbench.yml", "Agensh/config/teams/sol1-luna15/config.json",
         ):
             dest = self.root / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(SOURCE / Path(name).relative_to("Agensh"), dest)
+        shutil.copytree(SOURCE / "prompts", self.root / "Agensh/prompts")
         self.infra = self.storage / ".infra"
         for name in ("tmp", "home", "bin", "config"):
             (self.infra / name).mkdir(parents=True)
@@ -85,6 +88,69 @@ exec env HOME="$infra/home" DATA_ROOT="$infra/state" TRAJ_ROOT="${infra%/*}/runs
         return subprocess.run([str(self.root / "Agensh/scripts/launch_single_node.sh"), *team_args, "--task", task,
                                "--minutes", "90", "--storage-root", str(self.storage), *args],
                               cwd=cwd or self.root / "Agensh", env=env, text=True, capture_output=True)
+
+    def test_only_the_role_changes(self):
+        # SHA-256 of every historical team prompt in f02d0ee, not of a second
+        # copy produced by the new renderer.
+        original = {
+            "agents": "45ace4d595cfcf139d4f2021bbe2b933425d4518651b30493d3273d69f13bce0",
+            "pbench-brief": "9f5fbae48e83763237d7f18bbf860bdfd944b8e46f9435f00559904f57619fd6",
+            "task-brief": "b4a9ce567bd11fd70a8cad220076fb7295473d3cbb781a5f25cdc21fb699d202",
+            "kickoff": "ae722bd1daf84c44f8c9d9884c598f180cfa92998fc06879867f9f82cfe312c6",
+            "idle": "d4715047d462de60a02f40105207ba3547e36653d7eae68a3d99cc36e2f22a58",
+            "deadline-45m": "539ce733bf16ad4b0edd6dd15e087f2bd72ac880ddca65e4560b8ea62bf76a57",
+            "deadline-5m": "4517f74a74f41154c1f0a74f2e0167f1a60eb87a20d6ead19fcf7974cc89b2d6",
+        }
+        prompts = self.root / "Agensh/prompts"
+        for key, digest in original.items():
+            self.assertEqual(hashlib.sha256((prompts / f"{key}.txt").read_bytes()).hexdigest(), digest)
+        base = (prompts / "agents.txt").read_bytes()
+        peer = base.split(b"## The team\n\n", 1)[1].split(b" Your peer coders", 1)[0]
+        env = dict(PATH=os.environ["PATH"], GITEA_ORG="pbench", PBENCH_WORKERS="3",
+                   PBENCH_BRIEF=(prompts / "pbench-brief.txt").read_text().rstrip("\n"))
+        raw_compose = []
+        team = self.root / "role-team.json"
+        team.write_text(json.dumps({"agents": [{"model": "gpt-6.1-sol"},
+            {"count": 2, "model": "gpt-6-luna", "runtime": "codex", "route": "ghc"}]}))
+        for topology in (None, "self-organized", "centralized"):
+            result = self.invoke("--prepare-only", *(["--topology", topology] if topology else []), team_config=team)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            launch = Path(result.stdout.splitlines()[0].removeprefix("Launch: "))
+            plan = json.loads((launch / "topology.json").read_text())
+            text = next(launch.glob("generated/_gen-prod.*.yml")).read_text()
+            self.assertEqual(plan["name"], topology or "self-organized")
+            for i in range(1, 4):
+                agent = f"pbench-worker{i}"
+                role = plan["roles"][agent]
+                expected_role = ("coordinator" if i == 1 else "worker") if topology == "centralized" else "peer"
+                self.assertEqual(role, expected_role)
+                path = Path(plan["prompts"][role]["path"])
+                def render(data):
+                    return subprocess.check_output("envsubst", env=env | {"AGENT_NAME": agent}, input=data)
+                actual = render(path.read_bytes())
+                if role != "peer":
+                    fragment = (prompts / "topologies/centralized" / f"{role}.txt").read_bytes().rstrip(b"\n")
+                    self.assertEqual(actual.count(render(fragment)), 1)
+                    actual = actual.replace(render(fragment), render(peer))
+                    text = text.replace(json.dumps(str(path) + ":/opt/omcgitea/prompts/agents.md:ro"),
+                                        "../prompts/agents.txt:/opt/omcgitea/prompts/agents.md:ro")
+                else:
+                    self.assertEqual(path, prompts / "agents.txt")
+                self.assertEqual(actual, render(base))
+            raw_compose.append(text)
+        self.assertEqual(raw_compose[0], raw_compose[1])
+        self.assertEqual(raw_compose[0], raw_compose[2])
+
+    def test_topology_requires_a_known_role_span_and_a_team(self):
+        single = self.root / "one.json"
+        single.write_text('{"agents":[{"model":"gpt-6-luna"}]}')
+        result = self.invoke("--prepare-only", "--topology", "centralized", team_config=single)
+        self.assertIn("at least one worker", result.stderr)
+        path = self.root / "Agensh/prompts/agents.txt"
+        path.write_bytes(path.read_bytes() * 2)
+        result = self.invoke("--prepare-only", "--topology", "centralized")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exactly one original peer role", result.stderr)
 
     def test_unlisted_same_repo_names_select_distinct_workers_and_profiles(self):
         from pbench_task import profile_names
@@ -444,6 +510,11 @@ exec env HOME="$infra/home" DATA_ROOT="$infra/state" TRAJ_ROOT="${infra%/*}/runs
                 self.assertNotIn(" --build", cmd.stdout)
         self.assertEqual((original.st_ino, original.st_mtime_ns), (base.stat().st_ino, base.stat().st_mtime_ns))
         self.assertIn(" build", make("build").stdout)
+        # A later edit to the checkout's peer prompt must not prevent teardown.
+        with (source / "prompts/agents.txt").open("ab") as prompt:
+            prompt.write(b"\n")
+        down = make("down")
+        self.assertEqual(down.returncode, 0, down.stderr)
         (gen / "machine-overlay.yml").write_text("tampered")
         self.assertNotEqual(make("up").returncode, 0)
         base.unlink()
